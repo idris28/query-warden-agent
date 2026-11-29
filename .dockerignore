@@ -1,0 +1,6 @@
+# Only the build files go into the image; never local data, keys or results.
+*
+!pom.xml
+!src/
+!policy.yaml
+src/test/

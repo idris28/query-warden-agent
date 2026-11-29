@@ -6,8 +6,23 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres   # local dev only; set QW_ADMIN_PASSWORD to match if you change it
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"   # this computer only: the demo password is public
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d shop"]
       interval: 2s
       retries: 15
+
+  # The app itself, for running the demo with Docker only (no Java or Maven needed):
+  #   docker compose --profile app up --build
+  # Without the profile, `docker compose up` starts only PostgreSQL, as before.
+  app:
+    profiles: ["app"]
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}   # from your shell; never written into a file
+      QW_DB_URL: jdbc:postgresql://postgres:5432/shop
+    ports:
+      - "127.0.0.1:8080:8080"   # this computer only

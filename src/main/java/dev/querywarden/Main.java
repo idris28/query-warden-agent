@@ -150,6 +150,10 @@ public final class Main {
                         System.exit(2);
                     }
                 }
+                if (!share && WebServer.insideContainer()) {
+                    // in the Docker image: listen on the container's addresses; compose publishes it on 127.0.0.1 only
+                    opts = new WebServer.Options("0.0.0.0", opts.port(), opts.maxInFlight(), opts.perClientPerMinute());
+                }
                 if (host != null && !share) {
                     System.err.println("--host needs --share: without sign-in the page only runs on this computer.");
                     System.exit(2);

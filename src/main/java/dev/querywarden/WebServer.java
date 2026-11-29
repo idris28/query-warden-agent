@@ -189,7 +189,18 @@ public final class WebServer {
         return app;
     }
 
+    /**
+     * True inside the QueryWarden Docker image (QW_CONTAINER=1 and Docker's /.dockerenv marker). There the
+     * page must listen on all of the container's addresses to be reachable at all; docker-compose.yml
+     * publishes it on the computer's 127.0.0.1 only, so it is still reachable from this computer alone,
+     * and the localhost Host-header check and no-sign-in rules stay as they are.
+     */
+    static boolean insideContainer() {
+        return "1".equals(System.getenv("QW_CONTAINER")) && java.nio.file.Files.exists(java.nio.file.Path.of("/.dockerenv"));
+    }
+
     static void requireLoopback(String host) {
+        if ("0.0.0.0".equals(host) && insideContainer()) return;
         try {
             if (!InetAddress.getByName(host).isLoopbackAddress())
                 throw new IllegalArgumentException("For now the web page only runs on this computer; '" + host

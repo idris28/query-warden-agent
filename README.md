@@ -1,5 +1,8 @@
 # QueryWarden
 
+[![tests](https://github.com/idris28/query-warden-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/idris28/query-warden-agent/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Ask a PostgreSQL database questions in plain English and get read-only, checked answers: Claude
 writes the SQL, and independent guardrails make sure it can't read private data, change anything or
 be talked out of its rules.**
@@ -77,7 +80,16 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 ```
 
 Then open http://localhost:8080. [`demo.sh`](demo.sh) starts PostgreSQL in Docker, builds the app,
-creates the sample `shop` database with its read-only user and starts the web page. Step-by-step
+creates the sample `shop` database with its read-only user and starts the web page.
+
+**No Java or Maven?** Docker alone is enough: the third command becomes
+
+```bash
+docker compose --profile app up --build
+```
+
+The first build takes about a minute. The page is published on this computer only
+(`127.0.0.1:8080`); stop it with Ctrl-C. Step-by-step
 instructions, the command line and using your own database are further down.
 
 ## Results
@@ -1062,7 +1074,8 @@ eval/
   cases.yaml            the 65 evaluation questions for the demo database, with reference SQL
   CASES.md              the same, readable (querywarden eval --list)
   chinook/              the Chinook evaluation: policy written by `init`, 34 questions, readable list
-docker-compose.yml      local Postgres 16 for the demo
+docker-compose.yml      local Postgres 16 for the demo; `--profile app` also runs QueryWarden itself
+Dockerfile              builds and runs QueryWarden in a container (no Java or Maven needed)
 demo.sh                 the demo in one command: database, build, sample data, web page
 mcp.sh                  starts the MCP server for AI assistants, loading your shell's environment
 docs/images/            the demo animation and screenshots used in this README
