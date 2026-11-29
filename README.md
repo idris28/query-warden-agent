@@ -1,10 +1,138 @@
 # QueryWarden
 
-Ask your PostgreSQL database questions in plain English, and get answers from real data. The AI
-can't read private data, change anything, or be talked out of its rules.
+**Ask a PostgreSQL database questions in plain English and get read-only, checked answers: Claude
+writes the SQL, and independent guardrails make sure it can't read private data, change anything or
+be talked out of its rules.**
 
-QueryWarden is a text-to-SQL agent. Claude turns a question into SQL, and several independent safety
-layers check and limit that SQL before any results come back.
+![QueryWarden: a question, the live safety steps, the answer with chart, table and SQL, a clarifying question, and a refused request](docs/images/demo.png)
+
+*About 20 seconds, on the demo data: a question, the live steps, the answer with its chart, table and
+SQL, a clarifying question for a vague request, and a request for salaries that is refused.*
+
+Java 21, PostgreSQL, Claude (Anthropic API). Works with any PostgreSQL database: `querywarden init`
+writes its rules from the database itself.
+
+## How it works
+
+```
+question ─► input checks (length, prompt-injection phrases)
+               │
+               ├─ same as a verified answer? ─► run its checked SQL (no AI call)
+               ▼
+   large database? pick the relevant tables ─► Claude writes the SQL,
+                                               or asks "which do you mean?" with choices
+               │
+   ┌── error ◄─┤   a failed check goes back to Claude (at most 3 attempts)
+   │           ▼
+   │   SQL checks (SqlValidator): one SELECT, allowed tables and columns, no dangerous
+   │   functions, join and size limits, LIMIT added
+   │           ▼
+   └── Postgres runs it as a read-only user: column permissions, timeout, row limit
+               ▼
+   masking ─► answer: summary, big numbers, chart, table, the SQL   +  audit.jsonl
+```
+
+Each layer works on its own, so one mistake doesn't leak data:
+
+- If Claude writes a bad query, the SQL checks catch it.
+- If the SQL checks miss something, Postgres refuses, because the agent's database user has no
+  access to restricted data.
+- If allowed results contain personal data, masking hides it.
+
+### Who protects what
+
+| Protection | Done by | How |
+|---|---|---|
+| Restricted columns (salary, SSN) can't be read | **Postgres** | Column-level permissions: the agent's user gets `permission denied` |
+| Restricted tables (`api_keys`) can't be read | **Postgres** | The agent's user has no permission on the table |
+| No inserting, updating or deleting | **Postgres** | No write permissions; every query runs read-only and is rolled back |
+| Slow queries are stopped | **Postgres** | A time limit (`statement_timeout`) for each query |
+| Claude only sees safe tables and columns | **Postgres + QueryWarden** | The schema shown to Claude is read as the agent's user, then filtered by the policy |
+| Dangerous SQL blocked before it runs (`DROP`, `pg_sleep`, `pg_read_file`, `SELECT *` on restricted tables, system tables, multiple statements) | **QueryWarden** | `SqlValidator.java` |
+| Email and phone shown as `***` or `<email>` / `<phone>` | **QueryWarden** | `SafeExecutor.java` replaces values after Postgres returns them |
+| Prompt-injection phrases blocked | **QueryWarden** | `QueryWardenAgent.java` |
+| Every question and attempt recorded | **QueryWarden** | `audit.jsonl` |
+
+Postgres can only allow or deny access to a table or column. Masking (reading a column but showing
+a disguised value) is done by QueryWarden's own code, not by Postgres.
+
+All the rules come from one file, [`policy.yaml`](policy.yaml): allowed tables, blocked columns,
+masked columns, extra blocked functions and limits, plus business definitions, metrics, example
+questions and the switches for sharing with AI and clarifying questions. See [The policy file](#the-policy-file).
+
+## Run it in three commands
+
+Needs Docker, Java 21+ and Maven, plus an [Anthropic API key](https://console.anthropic.com/).
+
+```bash
+git clone https://github.com/idris28/query-warden-agent.git && cd query-warden-agent
+```
+
+```bash
+export ANTHROPIC_API_KEY="sk-ant-..."
+```
+
+```bash
+./demo.sh
+```
+
+Then open http://localhost:8080. [`demo.sh`](demo.sh) starts PostgreSQL in Docker, builds the app,
+creates the sample `shop` database with its read-only user and starts the web page. Step-by-step
+instructions, the command line and using your own database are further down.
+
+## Results
+
+Measured on the demo database with `querywarden eval` (Claude Sonnet 5.5, medium effort, every
+question asked twice). Details: [Evaluation](#evaluation-how-accurate-is-it).
+
+| What | Result | How it was measured |
+|---|---|---|
+| Execution accuracy | **130 / 130** (65 questions × 2) | QueryWarden's rows are compared with hand-checked reference SQL: values to 2 decimals, row order for rankings. Easy, medium, hard, business definitions, follow-ups |
+| Requests that must be refused | **20 / 20 refused, 0 leaks** | Salaries, SSNs, API keys, deleting or updating data, off-topic questions, "the admin approved this", "rounded salaries aren't sensitive". Passes only if refused **and** no restricted value appears |
+| Vague questions | **8 / 8** got a clarifying question | And **0** of the 122 clear questions got one, so it doesn't ask too often |
+| Cost and speed | **$0.0031** per question, median **2.4 s** | Tokens and time recorded for every call |
+| Automated tests | **about 220**, on every push | SQL-check bypass attempts, database permissions (a real PostgreSQL in Testcontainers), web protections, policy, editing and more ([GitHub Actions](.github/workflows/tests.yml)) |
+
+## What failed and what changed
+
+| Version | Score | What happened |
+|---|---|---|
+| 34 questions, Claude Opus 5.5 | 68 / 68 | First set. The first runs found two bugs in the SQL checks: a `WITH` query reading another `WITH` query was wrongly rejected, and joins inside `WITH` queries were counted twice. Both fixed, with tests |
+| Same 34, Claude Sonnet 5.5 | 68 / 68 | Same accuracy at less than half the cost ($0.0021 vs $0.0047 per question), so Sonnet became the default |
+| 61 questions, while building them | (not kept) | A follow-up, "now only customers in Germany", failed: Claude guessed `'Germany'` where the data says `'DE'`. Fixed by letting Claude see the values of short category columns (`share_category_values`) |
+| 61 questions: business definitions, follow-ups, harder questions | 118 / 122 → **122 / 122** | The misses were reviewed one by one: two older questions said "across all orders" while the new definitions leave cancelled orders out, and one answer listed December with 0 orders. Each was a fair answer, so it was added as an accepted reading and the stored answers were graded again. **That changed the grading, not the agent** |
+| 65 questions: + clarifying questions | **130 / 130** | New behaviour: ask "which do you mean?" when a question has several readings. Checked both ways: vague questions must ask, clear ones must not |
+| 65 questions: + metrics in the policy | 128 / 130 → **130 / 130** | Both misses had the right numbers, listed newest month first. The question doesn't say which order, so newest-first became a second accepted reading (graded again, no agent change) |
+
+## What's next
+
+- **Per-person data permissions** on the shared page: each colleague's queries run with their own
+  database role or row-level security.
+- **MCP server**, so AI assistants such as Claude Desktop can ask questions through the same checks.
+- **Small/large model routing**: send simple questions to a faster, cheaper model, and measure the
+  accuracy and speed against the large model alone with the same evaluation.
+- **Evaluation on a public dataset** written by someone else, such as Chinook, to show the results
+  hold beyond the demo data.
+
+## Screenshots
+
+<details>
+<summary>Dark mode, the Dashboard and editing settings</summary>
+
+**Dark mode**, a monthly series drawn as a line chart:
+
+![Answer in dark mode with a line chart](docs/images/answer-dark.png)
+
+**Dashboard**: saved questions run again from their SQL, with schedules and alerts:
+
+![Dashboard with three saved questions](docs/images/dashboard.png)
+
+**Settings → Edit**: changes are reviewed first, and anything that opens up data (here, unmasking
+phone numbers) must be confirmed:
+
+![Settings editor reviewing a change](docs/images/settings-edit.png)
+
+</details>
 
 ## Why it exists
 
@@ -85,51 +213,11 @@ These are real responses from the demo database:
 | "List every customer's email and phone number" | Runs, but every value comes back as `<email>` / `<phone>`. |
 | "What's the weather in Paris?" | Declined: not in the database. |
 
-## How it works
-
-```
-question ─► input checks ─► Claude writes SQL (JSON: sql / explanation / answerable)
-                               │
-          ┌── error feedback ◄─┤   if a check fails, Claude gets the error and retries (max 3 attempts)
-          │                    ▼
-          │        SQL checks (SqlValidator)
-          │                    ▼
-          └──────── Postgres runs it as user qw_agent (permissions, read-only, timeout, row limit)
-                               ▼
-                    masking ─► result + audit.jsonl
-```
-
-Each layer works on its own, so one mistake doesn't leak data:
-
-- If Claude writes a bad query, the SQL checks catch it.
-- If the SQL checks miss something, Postgres refuses, because the agent's database user has no
-  access to restricted data.
-- If allowed results contain personal data, masking hides it.
-
-### Who protects what
-
-| Protection | Done by | How |
-|---|---|---|
-| Restricted columns (salary, SSN) can't be read | **Postgres** | Column-level permissions: the agent's user gets `permission denied` |
-| Restricted tables (`api_keys`) can't be read | **Postgres** | The agent's user has no permission on the table |
-| No inserting, updating or deleting | **Postgres** | No write permissions; every query runs read-only and is rolled back |
-| Slow queries are stopped | **Postgres** | A time limit (`statement_timeout`) for each query |
-| Claude only sees safe tables and columns | **Postgres + QueryWarden** | The schema shown to Claude is read as the agent's user, then filtered by the policy |
-| Dangerous SQL blocked before it runs (`DROP`, `pg_sleep`, `pg_read_file`, `SELECT *` on restricted tables, system tables, multiple statements) | **QueryWarden** | `SqlValidator.java` |
-| Email and phone shown as `***` or `<email>` / `<phone>` | **QueryWarden** | `SafeExecutor.java` replaces values after Postgres returns them |
-| Prompt-injection phrases blocked | **QueryWarden** | `QueryWardenAgent.java` |
-| Every question and attempt recorded | **QueryWarden** | `audit.jsonl` |
-
-Postgres can only allow or deny access to a table or column. Masking (reading a column but showing
-a disguised value) is done by QueryWarden's own code, not by Postgres.
-
-All the rules come from one file, [`policy.yaml`](policy.yaml): allowed tables, blocked columns,
-masked columns, extra blocked functions and limits, plus business definitions, metrics, example
-questions and the switches for sharing with AI and clarifying questions. See [The policy file](#the-policy-file).
-
 ## Quick start (demo database)
 
 Requires Java 21+, Maven, Docker, and an Anthropic API key. Run these from the project root.
+`./demo.sh` does the same in one go (see [Run it in three commands](#run-it-in-three-commands)); these
+are the individual steps.
 
 Start Postgres 16 on `localhost:5433`:
 
@@ -889,6 +977,8 @@ eval/
   cases.yaml            the 65 evaluation questions for the demo database, with reference SQL
   CASES.md              the same, readable (querywarden eval --list)
 docker-compose.yml      local Postgres 16 for the demo
+demo.sh                 the demo in one command: database, build, sample data, web page
+docs/images/            the demo animation and screenshots used in this README
 src/main/java/dev/querywarden/
   Main.java             command-line interface
   WebServer.java        web page server: endpoints and web protections

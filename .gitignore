@@ -44,3 +44,5 @@ grants.sql
 .factorypath
 .DS_Store
 Thumbs.db
+# - Playwright browser automation output (screenshots, logs)
+.playwright-mcp/
