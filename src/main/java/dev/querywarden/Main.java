@@ -44,7 +44,7 @@ public final class Main {
         }
         String cmd = args.isEmpty() ? "help" : args.remove(0);
         String rest = String.join(" ", args);
-        if (!List.of("init", "setup", "schema", "check", "ask", "repl", "policy", "serve", "eval", "grants", "doctor", "users", "verified", "feedback", "saved").contains(cmd)) {
+        if (!List.of("init", "mcp", "setup", "schema", "check", "ask", "repl", "policy", "serve", "eval", "grants", "doctor", "users", "verified", "feedback", "saved").contains(cmd)) {
             System.out.println(USAGE);
             return;
         }
@@ -101,6 +101,22 @@ public final class Main {
         }
 
         switch (cmd) {
+            case "mcp" -> {
+                // stdout carries the protocol, so everything else that prints goes to stderr
+                java.io.PrintStream protocol = System.out;
+                System.setOut(System.err);
+                String key = System.getenv("ANTHROPIC_API_KEY");
+                boolean ai = key != null && !key.isBlank();
+                SqlGenerator generator = ai
+                        ? ClaudeSqlGenerator.forModels(ModelSwitch.withSaved(ModelSettings.fromEnv(), Path.of(".querywarden", "models.json")), fallbacks)
+                        : system -> text -> { throw new SqlGenerator.GeneratorException("ANTHROPIC_API_KEY isn't set.", "no key", null); };
+                QueryWardenAgent agent = new QueryWardenAgent(cfg, policy, generator, 3, Path.of("audit.jsonl"))
+                        .withVerified(VerifiedAnswers.forPolicy(policyFile));
+                System.err.println("QueryWarden MCP server ready on stdin/stdout (" + (ai ? "ask_question uses Claude" :
+                        "no ANTHROPIC_API_KEY: ask_question is off, run_sql works") + ").");
+                new McpServer(agent, policy, Database.describeSchema(cfg, policy), SavedQuestions.forPolicy(policyFile), ai)
+                        .serve(System.in, protocol);
+            }
             case "policy" -> System.out.print(policy.toYaml());
             case "setup" -> {
                 try {
@@ -152,7 +168,7 @@ public final class Main {
                 com.zaxxer.hikari.HikariDataSource pool = cfg.agentPool(opts.maxInFlight() + 1);
                 // models chosen on the Settings panel (kept in .querywarden/models.json) win over QW_* variables
                 ModelSwitch modelSwitch = new ModelSwitch(Path.of(".querywarden", "models.json"), models,
-                        m -> new ClaudeSqlGenerator(m, fallbacks), m -> new ClaudeAiHelper(m, fallbacks));
+                        m -> ClaudeSqlGenerator.forModels(m, fallbacks), m -> new ClaudeAiHelper(m, fallbacks));
                 models = modelSwitch.current();
                 AiHelper ai = modelSwitch;
                 System.out.println("Models: SQL " + models.sqlModel() + " (" + models.sqlEffort() + " effort), helper "
@@ -444,6 +460,7 @@ public final class Main {
     private static final String USAGE = """
             usage: querywarden <init|setup|schema|policy|ask|repl|check|serve> [text] [--policy FILE] [--no-fallbacks]
                    querywarden init [--schema NAME] [--output FILE] [--force]   write a first policy.yaml from your database
+                   querywarden mcp                 MCP server on stdin/stdout for AI assistants (Claude Desktop, Claude Code)
                    querywarden serve [--port N]    web page at http://localhost:8080 (this computer only)
                    querywarden serve --share [--host ADDRESS] [--port N]   share with colleagues (sign-in required)
                    querywarden users [list | add NAME [--reviewer] | remove NAME]   people who may sign in
@@ -461,7 +478,7 @@ public final class Main {
     private static QueryWardenAgent agent(Database.Config cfg, Policy policy, boolean fallbacks) throws Exception {
         // the same models as the web page: choices saved on its Settings panel win over the QW_* variables
         ModelSettings models = ModelSwitch.withSaved(ModelSettings.fromEnv(), Path.of(".querywarden", "models.json"));
-        return new QueryWardenAgent(cfg, policy, new ClaudeSqlGenerator(models, fallbacks), 3,
+        return new QueryWardenAgent(cfg, policy, ClaudeSqlGenerator.forModels(models, fallbacks), 3,
                 Path.of("audit.jsonl"));
     }
 

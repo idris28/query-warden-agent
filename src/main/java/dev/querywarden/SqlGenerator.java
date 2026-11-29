@@ -55,7 +55,21 @@ public interface SqlGenerator {
     interface Conversation {
         /** Send the next user turn (the question, or error feedback) and get the model's answer. */
         Output send(String userText);
+
+        /**
+         * Hands the question to a stronger model after this one's attempt failed (a rejected or failing
+         * query, a refusal or a clarifying question). True if it did: the caller then starts over with
+         * the first message. Plain conversations can't, so they return false.
+         */
+        default boolean escalate() {
+            return false;
+        }
     }
 
     Conversation open(String systemPrompt);
+
+    /** Like {@link #open(String)}, knowing the question, so a router can pick the model. */
+    default Conversation open(String systemPrompt, String question, boolean followUp) {
+        return open(systemPrompt);
+    }
 }

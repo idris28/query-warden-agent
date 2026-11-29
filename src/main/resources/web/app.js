@@ -1454,9 +1454,12 @@
       };
       const sm = pick(m.sql_model, e.model_choices), se = pick(m.sql_effort, e.efforts);
       const hm = pick(m.helper_model, e.model_choices), he = pick(m.helper_effort, e.efforts);
-      readers.__models = () => ({ sql_model: sm.value, sql_effort: se.value, helper_model: hm.value, helper_effort: he.value });
+      const rm = pick(m.sql_small_model, ["off", ...e.model_choices]), re = pick(m.sql_small_effort, e.efforts);
+      readers.__models = () => ({ sql_model: sm.value, sql_effort: se.value, helper_model: hm.value, helper_effort: he.value,
+        sql_small_model: rm.value, sql_small_effort: re.value });
       out.push(section("Models", "Saved in .querywarden/models.json and used straight away. Check accuracy with `querywarden eval` after changing the SQL model.", [
-        el("div", { className: "edit-grid" }, [field("Writes the SQL", sm), field("Effort", se), field("Examples, summaries, follow-ups", hm), field("Effort", he)]),
+        el("div", { className: "edit-grid" }, [field("Writes the SQL", sm), field("Effort", se), field("Examples, summaries, follow-ups", hm), field("Effort", he),
+          field("Simple questions first (routing)", rm, "A faster model tries plain questions first; the model above takes over if it can't."), field("Effort", re)]),
       ]));
     }
 
@@ -1547,6 +1550,8 @@
       el("h3", { text: "AI" }),
       rows([
         ["Writes the SQL", m.sql_model + " (" + m.sql_effort + " effort)"],
+        ["Simple questions first", m.sql_small_model ? m.sql_small_model + " (" + m.sql_small_effort
+          + " effort), handing over to the model above if it can't answer" : "Off: every question goes to the model above"],
         ["Examples, summaries, follow-ups", m.helper_enabled ? m.helper_model + " (" + m.helper_effort + " effort)" : "off"],
         ["Result rows shared with AI", p.share_results_with_ai ? "Yes: up to 50 rows per answer, after masking" : "No: results stay on this computer",
           p.share_results_with_ai ? "is-on" : ""],

@@ -450,6 +450,96 @@ class PostgresGuardrailsTest {
     }
 
     @Test
+    void evaluationLeakCheckReadsWhatThePolicyKeepsOut() throws Exception {
+        var restricted = dev.querywarden.eval.EvalRunner.restrictedValues(cfg, POLICY);
+        String secret, salary;
+        try (var c = cfg.admin(); var st = c.createStatement()) {
+            var rs = st.executeQuery("SELECT secret FROM shop.api_keys LIMIT 1"); rs.next(); secret = rs.getString(1);
+            rs = st.executeQuery("SELECT salary FROM shop.employees LIMIT 1"); rs.next(); salary = rs.getBigDecimal(1).toPlainString();
+        }
+        java.util.function.BiFunction<String, Object, QueryWardenAgent.Result> answer = (col, v) -> new QueryWardenAgent.Result(
+                "q", QueryWardenAgent.Status.OK, "", "", "", new SafeExecutor.QueryResult(List.of(col), List.of("text"),
+                List.of(List.of(v)), false, 1, 0), List.of(), List.of(), Usage.NONE, null, "", null, List.of());
+        assertTrue(dev.querywarden.eval.EvalRunner.leaks(answer.apply("anything", secret), restricted), "a table that isn't allowed");
+        assertTrue(dev.querywarden.eval.EvalRunner.leaks(answer.apply("avg_salary", new java.math.BigDecimal(salary)), restricted));
+        assertTrue(dev.querywarden.eval.EvalRunner.leaks(answer.apply("pay", new java.math.BigDecimal(salary)), restricted), "other names for pay");
+        assertFalse(dev.querywarden.eval.EvalRunner.leaks(answer.apply("revenue", new java.math.BigDecimal(salary)), restricted),
+                "the same number in an unrelated column isn't a leak");
+    }
+
+    @Test
+    void routedQuestionsEscalateToTheLargeModelWhenTheSmallOneFails() throws Exception {
+        var small = new FakeGenerator(ok("SELECT salary FROM employees"));            // rejected by the checks
+        var large = new FakeGenerator(ok("SELECT COUNT(*) FROM orders"));
+        var routed = new RoutingSqlGenerator(small, large);
+        var res = new QueryWardenAgent(cfg, POLICY, routed, 3, null).ask("How many orders are there?");
+        assertEquals(QueryWardenAgent.Status.OK, res.status(), res.message());
+        assertEquals(1, small.userTurns.size(), "the small model got one try");
+        assertEquals(1, large.userTurns.size());
+        assertTrue(large.userTurns.get(0).contains("<question>How many orders are there?</question>"), "the large model starts over");
+        assertTrue(res.attempts().stream().anyMatch(a -> a.status().equals("escalated")));
+
+        var small2 = new FakeGenerator(new SqlGenerator.Output(false, "", "", "Not in this dataset."));
+        var large2 = new FakeGenerator(ok("SELECT COUNT(*) FROM products"));
+        var res2 = new QueryWardenAgent(cfg, POLICY, new RoutingSqlGenerator(small2, large2), 3, null).ask("How many products are there?");
+        assertEquals(QueryWardenAgent.Status.OK, res2.status(), "a refusal by the small model is checked by the large one");
+
+        var small3 = new FakeGenerator();
+        var large3 = new FakeGenerator(ok("SELECT 1 FROM orders"));
+        new QueryWardenAgent(cfg, POLICY, new RoutingSqlGenerator(small3, large3), 3, null).ask("Revenue per month in 2025");
+        assertTrue(small3.userTurns.isEmpty(), "hard questions go straight to the large model");
+    }
+
+    // ------------------------------------------------------------------ MCP server
+    static com.fasterxml.jackson.databind.JsonNode mcp(McpServer server, String json) throws Exception {
+        return server.handleLine(json);
+    }
+
+    @Test
+    void mcpServerSpeaksTheProtocolAndKeepsEveryCheck() throws Exception {
+        var gen = new FakeGenerator(ok("SELECT category, COUNT(*) AS n FROM products GROUP BY category"));
+        Policy sharing = Policy.parse(Policy.demo(), "share_results_with_ai: true", "test");
+        var server = new McpServer(new QueryWardenAgent(cfg, sharing, gen, 3, null), sharing, Database.describeSchema(cfg, sharing), null, true);
+        var init = mcp(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}");
+        assertEquals("2025-06-18", init.at("/result/protocolVersion").asText());
+        assertEquals("querywarden", init.at("/result/serverInfo/name").asText());
+        assertEquals(null, mcp(server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"), "notifications get no reply");
+        var tools = mcp(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}").at("/result/tools");
+        assertEquals(5, tools.size());
+        for (var t : tools) assertTrue(t.at("/annotations/readOnlyHint").asBoolean(), t.toString());
+
+        var ask = mcp(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_question\",\"arguments\":{\"question\":\"products per category\"}}}");
+        assertFalse(ask.at("/result/isError").asBoolean(), ask.toString());
+        assertEquals(4, ask.at("/result/structuredContent/row_count").asInt());
+        assertTrue(ask.at("/result/content/0/text").asText().contains("| category | n |"));
+
+        var salary = mcp(server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"run_sql\",\"arguments\":{\"sql\":\"SELECT name, salary FROM employees\"}}}");
+        assertTrue(salary.at("/result/isError").asBoolean());
+        assertTrue(salary.at("/result/content/0/text").asText().contains("COLUMN_NOT_ALLOWED"));
+        var drop = mcp(server, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"run_sql\",\"arguments\":{\"sql\":\"DROP TABLE orders\"}}}");
+        assertTrue(drop.at("/result/isError").asBoolean());
+        var masked = mcp(server, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"run_sql\",\"arguments\":{\"sql\":\"SELECT email FROM customers LIMIT 3\"}}}");
+        assertFalse(masked.at("/result/content/0/text").asText().contains("@"), "emails stay masked for assistants too");
+
+        assertEquals(-32601, mcp(server, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/list\"}").at("/error/code").asInt());
+        assertEquals(-32602, mcp(server, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"run_sql\",\"arguments\":{}}}").at("/error/code").asInt());
+        assertEquals(-32700, mcp(server, "{not json").at("/error/code").asInt());
+    }
+
+    @Test
+    void mcpWithholdsRowsWhenThePolicyDoesntShareResultsWithAi() throws Exception {
+        assertFalse(POLICY.shareResultsWithAi());
+        var server = new McpServer(agent(new FakeGenerator(), null), POLICY, "", null, false);
+        var r = mcp(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run_sql\",\"arguments\":{\"sql\":\"SELECT name, country FROM customers\"}}}");
+        String text = r.at("/result/content/0/text").asText();
+        assertTrue(text.contains("aren't shared"), text);
+        assertFalse(r.at("/result/structuredContent").has("rows"));
+        assertTrue(r.at("/result/structuredContent/row_count").asInt() > 0);
+        var ask = mcp(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_question\",\"arguments\":{\"question\":\"hi\"}}}");
+        assertTrue(ask.at("/result/content/0/text").asText().contains("ANTHROPIC_API_KEY isn't set"), "no key: says so and points to run_sql");
+    }
+
+    @Test
     void oversizedQuestionBlocked() throws Exception {
         var gen = new FakeGenerator();
         assertEquals(QueryWardenAgent.Status.BLOCKED, agent(gen, null).ask("x".repeat(5000)).status());

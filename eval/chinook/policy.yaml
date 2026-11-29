@@ -1,0 +1,69 @@
+# QueryWarden policy: what the agent may see and do.
+# Written by `querywarden init` from schema 'public' of localhost:5433/chinook. It is a starting point: review every
+# section, then check it with `querywarden policy` and `querywarden doctor`.
+#
+# Names are case-insensitive. Unknown keys are an error, so typos can't silently switch a
+# protection off. This file controls QueryWarden's own checks and masking; give the database
+# user the same permissions too (`querywarden grants` prints the SQL).
+
+# The PostgreSQL schema the tables live in.
+schema: public
+
+# Tables Claude may query. Everything else is invisible and blocked.
+allowed_tables:
+  - album
+  - artist
+  - customer
+  - employee
+  - genre
+  - invoice
+  - invoice_line
+  - media_type
+  - playlist
+  - playlist_track
+  - track
+
+# Columns that must never be read: not shown to Claude, refused anywhere in a query, and
+# SELECT * is refused on these tables. Guessed from the names (secrets, ids, pay, card and
+# bank numbers, birth dates): add any others that are sensitive in your data.
+blocked_columns:
+  employee: [birth_date]
+
+# Columns that may be used (counted, grouped, joined) but are shown as *** in results.
+# Values that look like emails, phone numbers, SSNs or secret keys are hidden as well.
+masked_columns: [address, billing_address, email, fax, phone]
+
+# Extra functions to block, on top of the built-in list of dangerous PostgreSQL functions.
+blocked_functions: []
+
+# Result rows are only sent to Claude (for one-line summaries) if this is true.
+share_results_with_ai: false
+
+# Let Claude see the values of short category columns (statuses, country codes), so it writes
+# WHERE country = 'DE' rather than 'Germany'. Names, emails and similar are never included.
+share_category_values: false
+
+# Let Claude ask "which do you mean?" when a question can be read several ways.
+ask_clarifying_questions: true
+
+# What your business terms mean, applied whenever a question uses them. For example:
+# definitions:
+#   active customer: A customer with an order in the last 90 days.
+
+# Measures as exact SQL (SELECT <sql> FROM <from> WHERE <where>). For example:
+# metrics:
+#   revenue:
+#     description: Money from orders that weren't cancelled.
+#     sql: SUM(oi.quantity * oi.unit_price)
+#     from: order_items oi JOIN orders o ON o.id = oi.order_id
+#     where: o.status <> 'cancelled'
+#     time_column: o.order_date
+
+# Example questions on the web page are written by Claude from the tables above.
+
+limits:
+  max_rows: 200
+  timeout_ms: 3000
+  max_joins: 4
+  max_selects: 6
+  max_tables_in_prompt: 30

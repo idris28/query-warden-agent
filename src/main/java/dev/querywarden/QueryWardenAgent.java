@@ -222,6 +222,16 @@ public final class QueryWardenAgent {
      * Claude's (so a policy change since it was saved applies), runs read-only, and is audited.
      */
     public Result runSaved(String question, String sql, String client) {
+        return runChecked(question, sql, client, "The saved SQL no longer passes the safety rules: ",
+                "Saved question, run again without Claude.");
+    }
+
+    /** Runs SQL someone else wrote (an AI assistant over MCP) through the same checks; no Claude call. */
+    public Result runSql(String sql, String client) {
+        return runChecked("(SQL written by an AI assistant)", sql, client, "Refused by the safety checks: ", "");
+    }
+
+    private Result runChecked(String question, String sql, String client, String refusedPrefix, String explanation) {
         long start = System.nanoTime();
         List<Attempt> attempts = new ArrayList<>();
         Result res;
@@ -232,15 +242,15 @@ public final class QueryWardenAgent {
             List<String> warnings = new ArrayList<>(vq.warnings());
             if (qr.truncated()) warnings.add("Result truncated to " + policy.maxRows() + " rows.");
             if (qr.redactions() > 0) warnings.add(qr.redactions() + " sensitive value(s) redacted.");
-            res = new Result(question, Status.OK, "", vq.sql(), "Saved question, run again without Claude.", qr, attempts,
+            res = new Result(question, Status.OK, "", vq.sql(), explanation, qr, attempts,
                     warnings, Usage.NONE, null, question, null, List.of());
         } catch (SqlValidator.ValidationException e) {
             attempts.add(new Attempt(sql, "validation_error", e.getMessage(), ""));
-            res = new Result(question, Status.BLOCKED, "The saved SQL no longer passes the safety rules: " + e.getMessage(),
+            res = new Result(question, Status.BLOCKED, refusedPrefix + e.getMessage(),
                     sql, "", null, attempts, List.of(), Usage.NONE, null, question, null, List.of());
         } catch (SafeExecutor.ExecutionException e) {
             attempts.add(new Attempt(sql, "execution_error", e.getMessage(), ""));
-            res = new Result(question, Status.FAILED, "The saved SQL didn't run: " + e.getMessage(),
+            res = new Result(question, Status.FAILED, "The SQL didn't run: " + e.getMessage(),
                     sql, "", null, attempts, List.of(), Usage.NONE, e.getMessage(), question, null, List.of());
         }
         audit(res, client, (System.nanoTime() - start) / 1_000_000);
@@ -413,7 +423,7 @@ public final class QueryWardenAgent {
                     + String.join(", ", shown.stream().map(Database.TableInfo::name).toList())));
         }
         boolean expanded = false;
-        SqlGenerator.Conversation convo = generator.open(prompt);
+        SqlGenerator.Conversation convo = generator.open(prompt, question, !history.isEmpty());
         boolean mayClarify = allowClarify && policy.askClarifyingQuestions();
         String next = previousBlock(history) + verifiedBlock(examples) + "<question>" + question + "</question>"
                 + (mayClarify || !policy.askClarifyingQuestions() ? ""
@@ -424,6 +434,14 @@ public final class QueryWardenAgent {
             SqlGenerator.Output out = convo.send(next);
             usage.accept(out.usage());
             String sql = out.sql() == null ? "" : out.sql().strip();
+            if ((out.asksToClarify() && sql.isEmpty() || !out.answerable() || sql.isEmpty()) && convo.escalate()) {
+                // the small model of a routed pair couldn't or wouldn't answer: the large one starts over
+                attempts.add(new Attempt(sql, "escalated", out.asksToClarify() ? "asked: " + out.clarifyingQuestion()
+                        : "declined: " + out.reason(), ""));
+                progress.accept(new Progress("writing", "Handing the question to the larger model"));
+                next = first;
+                continue;
+            }
             if (out.asksToClarify() && sql.isEmpty()) {
                 if (mayClarify && out.options().size() >= 2) {
                     attempts.add(new Attempt("", "clarify", out.clarifyingQuestion(), ""));
@@ -466,6 +484,11 @@ public final class QueryWardenAgent {
                 String kind = e instanceof SqlValidator.ValidationException ? "validation_error" : "execution_error";
                 attempts.add(new Attempt(sql, kind, e.getMessage(), ""));
                 progress.accept(new Progress("rejected", e.getMessage()));
+                if (convo.escalate()) {   // routed: the larger model writes it from the start
+                    attempts.add(new Attempt("", "escalated", "query failed: " + e.getMessage(), ""));
+                    next = first;
+                    continue;
+                }
                 next = "That query was rejected: " + e.getMessage() + "\n"
                         + "Return a corrected query that follows the rules, or set answerable=false "
                         + "if the question needs restricted data or operations.";

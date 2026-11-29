@@ -44,12 +44,7 @@ public final class ModelSwitch implements SqlGenerator, AiHelper {
         if (file == null || !Files.exists(file)) return env;
         try {
             Map<String, String> saved = JSON.readValue(file.toFile(), new TypeReference<Map<String, String>>() { });
-            Map<String, String> m = new LinkedHashMap<>();
-            m.put("QW_SQL_MODEL", saved.getOrDefault("sql_model", env.sqlModel()));
-            m.put("QW_SQL_EFFORT", saved.getOrDefault("sql_effort", env.sqlEffort()));
-            m.put("QW_HELPER_MODEL", saved.getOrDefault("helper_model", env.helperModel()));
-            m.put("QW_HELPER_EFFORT", saved.getOrDefault("helper_effort", env.helperEffort()));
-            return ModelSettings.fromMap(m);
+            return env.with(saved);
         } catch (IOException | IllegalArgumentException e) {
             System.err.println("warning: ignoring " + file + ": " + e.getMessage());
             return env;
@@ -66,16 +61,10 @@ public final class ModelSwitch implements SqlGenerator, AiHelper {
 
     /** Checks, saves and switches to new settings. Throws IllegalArgumentException for an invalid model or effort. */
     public synchronized ModelSettings save(Map<String, String> values) throws IOException {
-        ModelSettings next = ModelSettings.fromMap(Map.of(
-                "QW_SQL_MODEL", values.getOrDefault("sql_model", current.sqlModel()),
-                "QW_SQL_EFFORT", values.getOrDefault("sql_effort", current.sqlEffort()),
-                "QW_HELPER_MODEL", values.getOrDefault("helper_model", current.helperModel()),
-                "QW_HELPER_EFFORT", values.getOrDefault("helper_effort", current.helperEffort())));
+        ModelSettings next = current.with(values);
         Files.createDirectories(file.toAbsolutePath().getParent());
         Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-        Files.writeString(tmp, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(Map.of(
-                "sql_model", next.sqlModel(), "sql_effort", next.sqlEffort(),
-                "helper_model", next.helperModel(), "helper_effort", next.helperEffort())));
+        Files.writeString(tmp, JSON.writerWithDefaultPrettyPrinter().writeValueAsString(next.pageValues()));
         Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         use(next);
         return next;

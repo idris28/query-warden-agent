@@ -19,7 +19,18 @@ import com.anthropic.models.beta.messages.BetaOutputConfig;
  * </ul>
  * Model choice isn't a guardrail, so it lives here rather than in policy.yaml.
  */
-public record ModelSettings(String sqlModel, String sqlEffort, String helperModel, String helperEffort) {
+public record ModelSettings(String sqlModel, String sqlEffort, String helperModel, String helperEffort,
+                            String sqlSmallModel, String sqlSmallEffort) {
+
+    /** Without routing: every question goes to {@code sqlModel}. */
+    public ModelSettings(String sqlModel, String sqlEffort, String helperModel, String helperEffort) {
+        this(sqlModel, sqlEffort, helperModel, helperEffort, "", "medium");
+    }
+
+    /** Routing: simple questions go to {@code sqlSmallModel} first ({@code QW_SQL_SMALL_MODEL}); "" means off. */
+    public boolean routing() {
+        return !sqlSmallModel.isEmpty();
+    }
 
     /**
      * Claude Sonnet 5.5: in the 2026-11-25 evaluation it matched Claude Opus 5.5 on all 34 questions
@@ -52,11 +63,40 @@ public record ModelSettings(String sqlModel, String sqlEffort, String helperMode
                 model(env, "QW_SQL_MODEL", d.sqlModel()),
                 effort(env, "QW_SQL_EFFORT", d.sqlEffort()),
                 model(env, "QW_HELPER_MODEL", d.helperModel()),
-                effort(env, "QW_HELPER_EFFORT", d.helperEffort()));
+                effort(env, "QW_HELPER_EFFORT", d.helperEffort()),
+                smallModel(env.apply("QW_SQL_SMALL_MODEL")),
+                effort(env, "QW_SQL_SMALL_EFFORT", d.sqlSmallEffort()));
+    }
+
+    /** "", "off" or "none" turn routing off; anything else must be a Claude model id. */
+    private static String smallModel(String v) {
+        if (v == null || v.isBlank() || v.strip().equalsIgnoreCase("off") || v.strip().equalsIgnoreCase("none")) return "";
+        return model(k -> v, "QW_SQL_SMALL_MODEL", "");
     }
 
     public static ModelSettings fromMap(Map<String, String> values) {
         return from(values::get);
+    }
+
+    /** The settings by the names the web page and models.json use; "off" when routing is off. */
+    public Map<String, String> pageValues() {
+        Map<String, String> m = new java.util.LinkedHashMap<>();
+        m.put("sql_model", sqlModel);
+        m.put("sql_effort", sqlEffort);
+        m.put("helper_model", helperModel);
+        m.put("helper_effort", helperEffort);
+        m.put("sql_small_model", routing() ? sqlSmallModel : "off");
+        m.put("sql_small_effort", sqlSmallEffort);
+        return m;
+    }
+
+    /** These settings with some changed (page names, as in {@link #pageValues()}); checked like the QW_* variables. */
+    public ModelSettings with(Map<String, String> changes) {
+        Map<String, String> m = new java.util.LinkedHashMap<>(pageValues());
+        changes.forEach((k, v) -> { if (m.containsKey(k) && v != null && !v.isBlank()) m.put(k, v.strip()); });
+        return fromMap(Map.of("QW_SQL_MODEL", m.get("sql_model"), "QW_SQL_EFFORT", m.get("sql_effort"),
+                "QW_HELPER_MODEL", m.get("helper_model"), "QW_HELPER_EFFORT", m.get("helper_effort"),
+                "QW_SQL_SMALL_MODEL", m.get("sql_small_model"), "QW_SQL_SMALL_EFFORT", m.get("sql_small_effort")));
     }
 
     private static String model(Function<String, String> env, String key, String def) {

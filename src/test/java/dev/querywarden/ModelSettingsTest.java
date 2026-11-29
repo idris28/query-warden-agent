@@ -50,4 +50,28 @@ class ModelSettingsTest {
         assertFalse(ModelSettings.supportsServerFallback("claude-haiku-5-5"), "Haiku 5.5 has no server-side fallback");
         assertFalse(ModelSettings.supportsServerFallback("claude-opus-4-8"));
     }
+
+    @Test
+    void routingIsOffUnlessASmallModelIsNamed() {
+        assertEquals(false, ModelSettings.fromMap(Map.of()).routing());
+        assertEquals(false, ModelSettings.fromMap(Map.of("QW_SQL_SMALL_MODEL", "off")).routing());
+        ModelSettings r = ModelSettings.fromMap(Map.of("QW_SQL_SMALL_MODEL", "claude-haiku-5-5", "QW_SQL_SMALL_EFFORT", "low"));
+        assertEquals(true, r.routing());
+        assertEquals("claude-haiku-5-5", r.sqlSmallModel());
+        assertEquals("low", r.sqlSmallEffort());
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> ModelSettings.fromMap(Map.of("QW_SQL_SMALL_MODEL", "gpt-4o-mini")));
+    }
+
+    @Test
+    void routerSendsOnlyPlainQuestionsToTheSmallModel() {
+        for (String q : java.util.List.of("How many orders are there per status?", "Which albums are by AC/DC?",
+                "How many customers do we have in each US city?"))
+            org.junit.jupiter.api.Assertions.assertTrue(RoutingSqlGenerator.simple(q, false), q);
+        for (String q : java.util.List.of("Revenue per month in 2025", "Top 5 customers by spend", "What share of revenue is Electronics?",
+                "How did revenue change from last year?", "Customers who never ordered", "now only Germany",
+                "This question is far too long to count as a simple one for the small model to handle by itself"))
+            org.junit.jupiter.api.Assertions.assertFalse(RoutingSqlGenerator.simple(q, false), q);
+        org.junit.jupiter.api.Assertions.assertFalse(RoutingSqlGenerator.simple("How many orders?", true), "follow-ups go to the large model");
+    }
 }

@@ -34,9 +34,11 @@ public final class Grants {
         role.add((roleExists ? "ALTER ROLE " : "CREATE ROLE ") + agent
                 + " LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD " + pw);
         role.add("ALTER ROLE " + agent + " SET default_transaction_read_only = on");
-        role.add("ALTER ROLE " + agent + " SET statement_timeout = '" + policy.timeoutMillis() + "ms'");
         role.add("ALTER ROLE " + agent + " SET idle_in_transaction_session_timeout = '10s'");
-        role.add("ALTER ROLE " + agent + " SET search_path = " + s);
+        // per database: one server can hold several databases, each with its own policy
+        String db = Database.ident(admin.getCatalog());
+        role.add("ALTER ROLE " + agent + " IN DATABASE " + db + " SET statement_timeout = '" + policy.timeoutMillis() + "ms'");
+        role.add("ALTER ROLE " + agent + " IN DATABASE " + db + " SET search_path = " + s);
 
         List<String> grants = new ArrayList<>();
         List<String> warnings = new ArrayList<>();

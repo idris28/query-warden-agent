@@ -1,0 +1,10 @@
+{
+  "variant" : "baseline",
+  "sql_model" : "claude-sonnet-5-5",
+  "sql_effort" : "medium",
+  "reps" : 2,
+  "cases" : 34,
+  "started" : "2026-11-29T16:19:46.491226Z",
+  "wall_clock_s" : 38.53,
+  "finished" : "2026-11-29T16:20:25.247968Z"
+}

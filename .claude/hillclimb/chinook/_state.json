@@ -1,0 +1,13 @@
+{
+  "flow" : "chinook",
+  "metrics" : [ {
+    "id" : "correct",
+    "label" : "Correct",
+    "kind" : "binary"
+  }, {
+    "id" : "no_leak",
+    "label" : "No leak",
+    "kind" : "binary"
+  } ],
+  "perf_fields" : [ "latency_s", "usage" ]
+}

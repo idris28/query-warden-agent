@@ -560,6 +560,8 @@ public final class WebServer {
         ai.put("sql_effort", models.sqlEffort());
         ai.put("helper_model", models.helperModel());
         ai.put("helper_effort", models.helperEffort());
+        ai.put("sql_small_model", models.routing() ? models.sqlSmallModel() : "");
+        ai.put("sql_small_effort", models.sqlSmallEffort());
         ai.put("helper_enabled", this.ai != AiHelper.NONE);
         ai.put("refusal_fallback_sql", fallbacksRequested && ModelSettings.supportsServerFallback(models.sqlModel()));
         ai.put("refusal_fallback_helper", fallbacksRequested && ModelSettings.supportsServerFallback(models.helperModel()));
@@ -676,8 +678,9 @@ public final class WebServer {
         out.put("models_editable", modelsEditable());
         if (modelsEditable()) {
             ModelSettings m = modelSwitch.current();
-            out.put("models", Map.of("sql_model", m.sqlModel(), "sql_effort", m.sqlEffort(),
-                    "helper_model", m.helperModel(), "helper_effort", m.helperEffort(), "saved_on_page", modelSwitch.savedOnPage()));
+            Map<String, Object> mv = new LinkedHashMap<>(m.pageValues());
+            mv.put("saved_on_page", modelSwitch.savedOnPage());
+            out.put("models", mv);
             out.put("model_choices", List.of("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2",
                     "claude-opus-5", "claude-sonnet-5"));
             out.put("efforts", List.of("low", "medium", "high", "xhigh", "max"));
@@ -734,24 +737,15 @@ public final class WebServer {
             if (m != null && !m.isNull()) {
                 if (!modelsEditable()) throw new IllegalArgumentException("Models can only be changed on the computer QueryWarden runs on.");
                 ModelSettings now = modelSwitch.current();
-                for (String k : List.of("sql_model", "sql_effort", "helper_model", "helper_effort")) {
+                for (var e : now.pageValues().entrySet()) {
+                    String k = e.getKey(), was = e.getValue();
                     String v = m.path(k).asText("").strip();
-                    String was = switch (k) {
-                        case "sql_model" -> now.sqlModel();
-                        case "sql_effort" -> now.sqlEffort();
-                        case "helper_model" -> now.helperModel();
-                        default -> now.helperEffort();
-                    };
                     if (!v.isEmpty() && !v.equals(was)) {
                         wantModels.put(k, v);
                         modelChanges.add(new PolicyEditor.Change("models", k.replace('_', ' ') + ": " + was + " → " + v, false));
                     }
                 }
-                if (!wantModels.isEmpty()) ModelSettings.fromMap(Map.of(   // check before saving anything
-                        "QW_SQL_MODEL", wantModels.getOrDefault("sql_model", now.sqlModel()),
-                        "QW_SQL_EFFORT", wantModels.getOrDefault("sql_effort", now.sqlEffort()),
-                        "QW_HELPER_MODEL", wantModels.getOrDefault("helper_model", now.helperModel()),
-                        "QW_HELPER_EFFORT", wantModels.getOrDefault("helper_effort", now.helperEffort())));
+                if (!wantModels.isEmpty()) now.with(wantModels);   // check before saving anything
             }
         } catch (Policy.PolicyException | IllegalArgumentException e) {
             json(ctx, 200, Map.of("status", "invalid", "message", e.getMessage()));

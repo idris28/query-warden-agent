@@ -27,7 +27,7 @@ Supabase assistant, Chat2DB and DB-GPT were only looked at lightly.
 | Queries run as the signed-in person (their permissions, row-level security) | Vanna 2.0, Looker/BigQuery agents, Metabot; WrenAI paid tier | In QueryWarden's shared mode everyone uses the same database user | https://github.com/vanna-ai/vanna ; https://docs.cloud.google.com/gemini/docs/conversational-analytics-api/known-limitations | Not yet (shared mode uses one database user) |
 | Slack and Teams | Genie, Metabot, Dataherald | Answers where people already work | https://docs.databricks.com/aws/en/genie-one/genie-slack ; https://docs.databricks.com/aws/en/integrations/msft-teams | Partly: alerts can go to a Slack or Teams webhook (`QW_ALERT_WEBHOOK`); no bot |
 | Alerts on a schedule | Metabot (set up from Slack) | Questions become monitoring | Metabase 60 announcement (dev.to, "metabase-60-we-made-ai-open-source…") | Built: saved questions with schedules and alerts |
-| MCP server | Metabase, WrenAI | Lets AI assistants use the same governed pipeline | same; WrenAI README | Not yet |
+| MCP server | Metabase, WrenAI | Lets AI assistants use the same governed pipeline | same; WrenAI README | Built: `querywarden mcp` (ask_question, run_sql, describe_data, saved questions) |
 | Reusing saved questions and dashboards | Metabot looks for an existing question first; WrenAI dashboards | Fewer duplicate, inconsistent answers | https://www.metabase.com/features/metabot-ai | Built: saved questions and the Dashboard |
 | Picking relevant tables for large schemas | LlamaIndex table retriever, WrenAI, LangChain | A full schema doesn't fit in the prompt | https://developers.llamaindex.ai/python/examples/index_structs/struct_indices/sqlindexdemo/ | Built: above `limits.max_tables_in_prompt` (default 30) tables |
 | Many database types | WrenAI (22+ sources), Vanna | Wider use | WrenAI README ; https://github.com/vanna-ai/vanna | Not yet (PostgreSQL only) |
@@ -65,7 +65,7 @@ item 3 on 2026-11-26 (see "Clarifying questions"), and items 5, 6 and 8 on 2026-
 5. **Structured metrics in `policy.yaml`.** Define metrics and their joins as data, next to the prose
    definitions.
 6. **Large schemas.** Pick the relevant tables for each question instead of sending all of them.
-7. **MCP server and Slack bot** that go through the same checks.
+7. **MCP server and Slack bot** that go through the same checks (MCP server built 2026-11-29; Slack: alerts only, via webhook).
 8. **Saved questions with scheduled alerts**, leading to dashboards built from questions (built: the Dashboard).
 
 ## Web page design (2026-11-26)

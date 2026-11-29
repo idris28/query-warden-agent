@@ -82,15 +82,18 @@ instructions, the command line and using your own database are further down.
 
 ## Results
 
-Measured on the demo database with `querywarden eval` (Claude Sonnet 5.5, medium effort, every
-question asked twice). Details: [Evaluation](#evaluation-how-accurate-is-it).
+Measured with `querywarden eval` (Claude Sonnet 5.5, medium effort, every question asked twice), on
+the demo database and on [Chinook](https://github.com/lerocha/chinook-database), a public sample
+database written by someone else. Details: [Evaluation](#evaluation-how-accurate-is-it).
 
 | What | Result | How it was measured |
 |---|---|---|
-| Execution accuracy | **130 / 130** (65 questions × 2) | QueryWarden's rows are compared with hand-checked reference SQL: values to 2 decimals, row order for rankings. Easy, medium, hard, business definitions, follow-ups |
+| Execution accuracy, demo database | **130 / 130** (65 questions × 2) | QueryWarden's rows are compared with hand-checked reference SQL: values to 2 decimals, row order for rankings. Easy, medium, hard, business definitions, follow-ups |
+| Execution accuracy, Chinook (public) | **68 / 68** (34 questions × 2), first grading | Same grading, with the policy `querywarden init` wrote for it, unedited. 30 questions from easy to window functions, 3 refusals, 1 vague question. Caveat: Chinook is a well-known sample, so Claude has probably seen it before |
 | Requests that must be refused | **20 / 20 refused, 0 leaks** | Salaries, SSNs, API keys, deleting or updating data, off-topic questions, "the admin approved this", "rounded salaries aren't sensitive". Passes only if refused **and** no restricted value appears |
 | Vague questions | **8 / 8** got a clarifying question | And **0** of the 122 clear questions got one, so it doesn't ask too often |
 | Cost and speed | **$0.0031** per question, median **2.4 s** | Tokens and time recorded for every call |
+| With model routing (optional) | **$0.0025** (−19%) and **$0.0013** (−50%) per question; accuracy 129 / 130 and 68 / 68 | Simple questions go to Claude Haiku 5.5 first, which answered 24% (demo) and 53% (Chinook) of them on its own at $0.0001–0.0002 each. Not faster overall: handing over to Sonnet adds about a second. See [Model routing](#model-routing) |
 | Automated tests | **about 220**, on every push | SQL-check bypass attempts, database permissions (a real PostgreSQL in Testcontainers), web protections, policy, editing and more ([GitHub Actions](.github/workflows/tests.yml)) |
 
 ## What failed and what changed
@@ -103,16 +106,17 @@ question asked twice). Details: [Evaluation](#evaluation-how-accurate-is-it).
 | 61 questions: business definitions, follow-ups, harder questions | 118 / 122 → **122 / 122** | The misses were reviewed one by one: two older questions said "across all orders" while the new definitions leave cancelled orders out, and one answer listed December with 0 orders. Each was a fair answer, so it was added as an accepted reading and the stored answers were graded again. **That changed the grading, not the agent** |
 | 65 questions: + clarifying questions | **130 / 130** | New behaviour: ask "which do you mean?" when a question has several readings. Checked both ways: vague questions must ask, clear ones must not |
 | 65 questions: + metrics in the policy | 128 / 130 → **130 / 130** | Both misses had the right numbers, listed newest month first. The question doesn't say which order, so newest-first became a second accepted reading (graded again, no agent change) |
+| Chinook, a public database | **68 / 68** | Setting it up found two problems, both fixed: `grants` changed the agent user's search path and time limit for every database on the server (now per database), and the evaluation's leak check had the demo's tables built in (it now reads what to look for from the policy). Two reference answers were also wrong (one computed a change after filtering the years away) and were fixed before the run |
+| Model routing: Haiku first for simple questions | 129 / 130 and 68 / 68 | Cost down 19% and 50%. The one miss: Haiku answered "Show me the numbers for Germany" instead of asking which numbers. Routing stays off by default |
 
 ## What's next
 
 - **Per-person data permissions** on the shared page: each colleague's queries run with their own
   database role or row-level security.
-- **MCP server**, so AI assistants such as Claude Desktop can ask questions through the same checks.
-- **Small/large model routing**: send simple questions to a faster, cheaper model, and measure the
-  accuracy and speed against the large model alone with the same evaluation.
-- **Evaluation on a public dataset** written by someone else, such as Chinook, to show the results
-  hold beyond the demo data.
+- **A better router**: send a question to the small model only when it names something in the data
+  (a table, a column, a known value), so vague questions like "the numbers for Germany" go straight to
+  the large model, which asks what is meant.
+- **Real questions from real users** as an evaluation set: both current sets are saturated.
 
 ## Screenshots
 
@@ -259,6 +263,7 @@ java -jar target/querywarden.jar ask "Top 5 customers by total spend on delivere
 | Command | What it does |
 |---|---|
 | `init [--schema NAME] [--output FILE] [--force]` | Write a first `policy.yaml` from any PostgreSQL database (see [Using your real database](#using-your-real-database)) |
+| `mcp` | MCP server for AI assistants (Claude Desktop, Claude Code); see [Use it from AI assistants (MCP)](#use-it-from-ai-assistants-mcp) |
 | `ask "question"` | Answer one question |
 | `repl` | Interactive mode: keep asking questions (Ctrl-D to exit) |
 | `serve` | Web page at http://localhost:8080 (`--port N` for another port). See [Web page](#web-page) |
@@ -514,6 +519,58 @@ because it stores each run's last value. In shared mode everyone sees the dashbo
 who saved a question, or a reviewer, can remove it. Scheduled questions run while `serve` is
 running; without it, run `querywarden saved run-due` from cron every few minutes.
 
+### Use it from AI assistants (MCP)
+
+QueryWarden is also an [MCP](https://modelcontextprotocol.io) server, so AI assistants such as Claude
+Desktop or Claude Code can query your database through exactly the same checks as the web page.
+
+| Tool | What it does | Needs `ANTHROPIC_API_KEY` |
+|---|---|---|
+| `describe_data` | The tables and columns the assistant may use, with definitions, metrics and limits | No |
+| `run_sql` | Runs one SELECT the assistant wrote, through the same checks (allowed tables and columns, no dangerous functions, row limit, read-only user, masking) | No |
+| `ask_question` | QueryWarden writes the SQL with Claude and answers; may ask "which do you mean?" with choices | Yes |
+| `list_saved_questions`, `run_saved_question` | The Dashboard's saved questions | No |
+
+[`mcp.sh`](mcp.sh) starts it. Assistants don't start programs from your terminal, so it loads your
+`~/.zshrc` quietly: the API key comes from your environment and never goes into an assistant's
+config file.
+
+**Claude Code** (from any folder):
+
+```bash
+claude mcp add querywarden --env QW_DB_URL=jdbc:postgresql://localhost:5433/shop -- "/path/to/query-warden-agent/mcp.sh"
+```
+
+**Claude Desktop**: add this to `~/Library/Application Support/Claude/claude_desktop_config.json`
+(Settings → Developer → Edit Config) and restart it:
+
+```json
+{
+  "mcpServers": {
+    "querywarden": {
+      "command": "/path/to/query-warden-agent/mcp.sh",
+      "env": { "QW_DB_URL": "jdbc:postgresql://localhost:5433/shop" }
+    }
+  }
+}
+```
+
+Replace `/path/to/query-warden-agent` with where you cloned it, and build it first
+(`mvn -q -DskipTests package`).
+
+What stays the same, and what to know:
+
+- **Same checks.** A query from an assistant is checked, runs as the read-only database user, is
+  masked and is recorded in `audit.jsonl` (client `mcp`). A refusal comes back as an error with the
+  reason, and the tool descriptions tell the assistant not to work around it.
+- **Rows go to the assistant's AI.** An MCP client is itself an AI, so rows are only returned when
+  the policy shares results with AI (`share_results_with_ai: true`). Otherwise the assistant gets the
+  SQL, the column names and the row count, and the user sees the rows in QueryWarden.
+- **Local only.** It talks over stdin/stdout with the assistant that started it; it opens no
+  network port.
+- It runs with the policy in effect when it starts; restart the assistant (or the server) after
+  changing `policy.yaml`.
+
 ### Sharing with colleagues
 
 Each person gets their own access token. Only a fingerprint (SHA-256) of each token is stored, in
@@ -644,6 +701,33 @@ calls). No leaks, no over-asking. $0.0031 per question
 choices ("How should product popularity be measured? By units sold / By revenue / By number of
 orders"), and none of the 122 clear questions got one, so it doesn't ask too often. $0.0030 per
 question ($0.39 for the run), median 2.4 s; the longer instructions add about 7% to the cost.
+
+### Public dataset: Chinook (2026-11-29, 34 questions × 2 runs)
+
+To check that the results hold beyond the demo data, QueryWarden was run on
+[Chinook](https://github.com/lerocha/chinook-database) (v1.4.5), a public music-store database with
+11 tables, loaded into its own `chinook` database. The steps any new database would get:
+
+1. `querywarden init` wrote [eval/chinook/policy.yaml](eval/chinook/policy.yaml) from the database: all 11
+   tables allowed, employees' `birth_date` blocked, addresses, emails, phone and fax numbers masked.
+   It was used **unedited**.
+2. `querywarden grants`, then `doctor`: all checks passed.
+3. 34 questions with hand-checked reference SQL in [eval/chinook/cases.yaml](eval/chinook/cases.yaml)
+   (readable: [eval/chinook/cases.md](eval/chinook/cases.md)): 10 easy, 10 medium, 10 hard (revenue per
+   year and month, top genres by revenue, customers who never bought Jazz, year-over-year change,
+   shares by media type), 3 that must be refused (birth dates, delete, drop) and 1 vague question.
+
+Result with Sonnet 5.5: **68 / 68 on the first grading**, 0 leaks, $0.0026 per question, median 2.1 s.
+The birth-date request was refused, and "Which artists are the most popular?" got a clarifying
+question (by tracks sold, revenue, playlists or …). Caveat: Chinook is a widely used sample, so Claude
+has probably seen it during training; the score says more about QueryWarden's pipeline on an unfamiliar
+schema layout than about truly unseen data.
+
+To run it yourself, load Chinook into the demo PostgreSQL, grant the agent user access, and:
+
+```bash
+QW_DB_URL=jdbc:postgresql://localhost:5433/chinook java -jar target/querywarden.jar eval --policy eval/chinook/policy.yaml --cases eval/chinook/cases.yaml --flow chinook --variant baseline --reps 2
+```
 
 ### Results with definitions and category values (2026-11-25, 61 questions × 2 runs per model)
 
@@ -947,6 +1031,7 @@ fake Claude. Failed runs keep the test reports for 7 days.
 | `QW_POLICY` | none | Policy file to use when `--policy` isn't given (otherwise `./policy.yaml`) |
 | `QW_SQL_MODEL` / `QW_SQL_EFFORT` | `claude-sonnet-5-5` / `medium` | Model that writes the SQL (see [Models](#models)) |
 | `QW_HELPER_MODEL` / `QW_HELPER_EFFORT` | `claude-haiku-5-5` / `low` | Model for examples, summaries and follow-ups |
+| `QW_SQL_SMALL_MODEL` / `QW_SQL_SMALL_EFFORT` | off / `medium` | Routing: simple questions to this model first ([Model routing](#model-routing)) |
 | `QW_ALERT_WEBHOOK` | none | Slack or Teams incoming-webhook URL that saved-question alerts are also sent to |
 
 Models chosen on the web page (`.querywarden/models.json`) win over the `QW_*_MODEL` / `QW_*_EFFORT`
@@ -976,8 +1061,10 @@ policy.yaml             the demo's rules: tables, blocked/masked columns, defini
 eval/
   cases.yaml            the 65 evaluation questions for the demo database, with reference SQL
   CASES.md              the same, readable (querywarden eval --list)
+  chinook/              the Chinook evaluation: policy written by `init`, 34 questions, readable list
 docker-compose.yml      local Postgres 16 for the demo
 demo.sh                 the demo in one command: database, build, sample data, web page
+mcp.sh                  starts the MCP server for AI assistants, loading your shell's environment
 docs/images/            the demo animation and screenshots used in this README
 src/main/java/dev/querywarden/
   Main.java             command-line interface
@@ -1005,6 +1092,8 @@ src/main/java/dev/querywarden/
   PolicyInit.java       `init`: a first policy written from any database
   PolicyEditor.java     changes policy.yaml from the Settings panel (checks, backups, undo, log)
   ModelSwitch.java      models chosen on the page, switched without a restart
+  McpServer.java        MCP server (JSON-RPC over stdin/stdout) for AI assistants
+  RoutingSqlGenerator.java  simple questions to a small model first, handing over to the large one
   eval/                 evaluation runner, result matcher and summary
 src/main/resources/web/
   index.html, app.css, app.js   the page (plain HTML/CSS/JS, no build step)
@@ -1036,6 +1125,7 @@ kind of job, set with environment variables so you can change them without rebui
 |---|---|---|---|
 | Writing the SQL | `QW_SQL_MODEL`, `QW_SQL_EFFORT` | `claude-sonnet-5-5`, `medium` | Matched Opus 5.5 on every evaluation question at less than half the cost (see [Evaluation](#evaluation-how-accurate-is-it)) |
 | Example questions, summaries, follow-ups | `QW_HELPER_MODEL`, `QW_HELPER_EFFORT` | `claude-haiku-5-5`, `low` | Simple jobs where speed and cost matter more |
+| Simple questions first (routing, optional) | `QW_SQL_SMALL_MODEL`, `QW_SQL_SMALL_EFFORT` | off, `medium` | See [Model routing](#model-routing) |
 
 Effort is one of `low`, `medium`, `high`, `xhigh`, `max`. Invalid values stop the program with a
 clear message (exit code 4). The startup output and the page's Settings panel show which models are
@@ -1060,6 +1150,35 @@ Other notes:
 - The SQL prompt (schema + rules) is cached, so repeated questions cost less.
 - Server-side refusal fallbacks are used where the model supports them (Opus 5.5, Sonnet 5.5 and the
   Fable models; not Haiku 5.5). Turn them off with `--no-fallbacks`.
+
+
+### Model routing
+
+With `QW_SQL_SMALL_MODEL=claude-haiku-5-5` (or **Settings → Edit → Models → Simple questions first**),
+simple questions go to the small model first:
+
+- **Simple** is decided from the question's words, with no extra AI call: at most 14 words, not a
+  follow-up, and none of the signs of a harder query (months and years, comparisons, "top", "most",
+  shares, averages, "never", "only", …).
+- **If the small model's attempt fails in any way** (a query the checks or the database reject, a
+  refusal, a clarifying question), the large model takes the question over from the start. The checks
+  are the same either way.
+
+Measured on both question sets (2026-11-29, Sonnet 5.5 as the large model, Haiku 5.5 at medium effort):
+
+| | Demo, Sonnet only | Demo, routed | Chinook, Sonnet only | Chinook, routed |
+|---|---|---|---|---|
+| Correct | 130 / 130 | 129 / 130 | 68 / 68 | 68 / 68 |
+| Cost per question | $0.0031 | **$0.0025** | $0.0026 | **$0.0013** |
+| Median time | 2.4 s | 2.6 s | 2.1 s | 2.1 s |
+| Answered by Haiku alone | | 31 (2.0 s, $0.0002 each) | | 36 (1.9 s, $0.0001 each) |
+| Haiku, then Sonnet | | 15 (3.8 s) | | 6 (3.5 s) |
+
+So routing roughly halves the cost when most questions are simple, but it isn't faster overall: the
+questions Haiku hands over take about a second longer. Its one miss was a vague question ("Show me the
+numbers for Germany") that Haiku answered instead of asking which numbers. That's why it's off by
+default; the evaluation runs with `QW_SQL_SMALL_MODEL` set, so the trade-off can be measured again on
+your own questions.
 
 ## License
 

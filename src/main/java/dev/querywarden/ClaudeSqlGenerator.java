@@ -53,6 +53,15 @@ public final class ClaudeSqlGenerator implements SqlGenerator {
         this(ModelSettings.defaults(), useFallbacks);
     }
 
+    /** The SQL writer for these settings: one model, or simple questions to the small model first. */
+    public static SqlGenerator forModels(ModelSettings models, boolean useFallbacks) {
+        SqlGenerator big = new ClaudeSqlGenerator(models, useFallbacks);
+        if (!models.routing()) return big;
+        AnthropicClient client = AnthropicOkHttpClient.fromEnv();
+        return new RoutingSqlGenerator(new ClaudeSqlGenerator(client, models.sqlSmallModel(),
+                ModelSettings.effortValue(models.sqlSmallEffort()), useFallbacks), big);
+    }
+
     public ClaudeSqlGenerator(ModelSettings models, boolean useFallbacks) {
         this(AnthropicOkHttpClient.fromEnv(), models.sqlModel(), ModelSettings.effortValue(models.sqlEffort()),
                 useFallbacks);

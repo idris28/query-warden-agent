@@ -492,7 +492,7 @@ public final class Database {
     }
 
     /** Quote an SQL identifier. */
-    static String ident(String name) {
+    public static String ident(String name) {
         return "\"" + name.replace("\"", "\"\"") + "\"";
     }
 }
