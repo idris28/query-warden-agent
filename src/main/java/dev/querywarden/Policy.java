@@ -44,6 +44,49 @@ public record Policy(
         int maxTablesInPrompt) {
 
     /**
+     * Every Policy, however it is created (parsed from a file, {@link #defaults()}, {@link #demo()}, a
+     * {@code with…} copy, a test), must have metrics that pass the same checks as Claude's SQL: allowed
+     * tables and columns, no blocked functions, within the limits. Checking here, not only in
+     * {@link #parse}, means no Policy with an unsafe metric can exist at all.
+     *
+     * @throws IllegalArgumentException naming the metric, and the limit when a limit is what it exceeds
+     */
+    public Policy {
+        if (metrics != null && !metrics.isEmpty()) {
+            // the same rules without metrics: the validator never looks at metrics, and an empty map skips
+            // this check, so there is no recursion
+            Policy rules = new Policy(schema, allowedTables, blockedColumns, maskedColumns, maxRows, timeoutMillis,
+                    maxJoins, maxSelects, maxQuestionChars, maxSqlChars, blockedFunctions, examples, shareResultsWithAi,
+                    definitions, shareCategoryValues, askClarifyingQuestions, Map.of(), maxTablesInPrompt);
+            SqlValidator validator = new SqlValidator(rules);
+            for (var e : metrics.entrySet()) {
+                try {
+                    validator.validate(e.getValue().query(e.getKey()));
+                } catch (SqlValidator.ValidationException ex) {
+                    throw new IllegalArgumentException(metricProblem(e.getKey(), ex, rules));
+                }
+            }
+        }
+    }
+
+    /** Why a metric was refused, naming the limit when that is the cause, so a limit change isn't blamed on the metric. */
+    static String metricProblem(String name, SqlValidator.ValidationException ex, Policy rules) {
+        String m = ex.getMessage();
+        var joins = java.util.regex.Pattern.compile("uses (\\d+) joins").matcher(m);
+        if (joins.find())
+            return "metrics." + name + " needs " + joins.group(1) + (joins.group(1).equals("1") ? " join" : " joins")
+                    + ", but limits.max_joins is " + rules.maxJoins() + ". Raise the limit or simplify the metric.";
+        var selects = java.util.regex.Pattern.compile("has (\\d+) SELECT blocks").matcher(m);
+        if (selects.find())
+            return "metrics." + name + " needs " + selects.group(1) + " SELECT blocks, but limits.max_selects is "
+                    + rules.maxSelects() + ". Raise the limit or simplify the metric.";
+        if (m.contains("SQL exceeds"))
+            return "metrics." + name + " is longer than limits.max_sql_chars (" + rules.maxSqlChars()
+                    + "). Raise the limit or shorten the metric.";
+        return "metrics." + name + " is not allowed: " + m;
+    }
+
+    /**
      * A measure defined as data: always computed with exactly this SQL.
      * The query is {@code SELECT <sql> AS <name> FROM <from> [WHERE <where>]}; Claude adds grouping and
      * time filters around it. {@code timeColumn} is the column to use for "per month", "in 2025", ….
@@ -319,7 +362,9 @@ public record Policy(
         if (allowed.isEmpty())
             throw new PolicyException(origin + ": allowed_tables must list the tables QueryWarden may query. "
                     + "`querywarden init` writes a policy with them from your database.");
-        Policy p = new Policy(
+        Policy p;
+        try {
+            p = new Policy(
                 schema, Set.copyOf(allowed), Map.copyOf(blocked), Set.copyOf(masked),
                 limit(limits, "max_rows", d.maxRows(), 1, 10_000, origin),
                 limit(limits, "timeout_ms", d.timeoutMillis(), 100, 600_000, origin),
@@ -335,14 +380,8 @@ public record Policy(
                 clarify,
                 java.util.Collections.unmodifiableMap(metrics),
                 limit(limits, "max_tables_in_prompt", d.maxTablesInPrompt(), 1, 10_000, origin));
-        // every metric must pass the same checks as Claude's SQL: allowed tables and columns only
-        SqlValidator validator = new SqlValidator(p);
-        for (var e : p.metrics().entrySet()) {
-            try {
-                validator.validate(e.getValue().query(e.getKey()));
-            } catch (SqlValidator.ValidationException ex) {
-                throw new PolicyException(origin + ": metrics." + e.getKey() + " is not allowed: " + ex.getMessage());
-            }
+        } catch (IllegalArgumentException e) {   // a metric the rules refuse (checked as the Policy is built)
+            throw new PolicyException(origin + ": " + e.getMessage());
         }
         return p;
     }

@@ -71,6 +71,28 @@ class MetricsTablesSavedTest {
     }
 
     @Test
+    void noPolicyCanHoldAnUnsafeMetricHoweverItIsBuilt() throws Exception {
+        Policy d = Policy.demo();
+        var payroll = java.util.Map.of("payroll", new Policy.Metric("Total pay", "SUM(salary)", "employees", "", ""));
+        var e = assertThrows(IllegalArgumentException.class, () -> new Policy(d.schema(), d.allowedTables(),
+                d.blockedColumns(), d.maskedColumns(), d.maxRows(), d.timeoutMillis(), d.maxJoins(), d.maxSelects(),
+                d.maxQuestionChars(), d.maxSqlChars(), d.blockedFunctions(), d.examples(), d.shareResultsWithAi(),
+                d.definitions(), d.shareCategoryValues(), d.askClarifyingQuestions(), payroll, d.maxTablesInPrompt()));
+        assertTrue(e.getMessage().contains("metrics.payroll is not allowed"), e.getMessage());
+
+        Policy ok = Policy.parse(Policy.demo(), METRICS, "t");
+        assertEquals(ok.metrics(), ok.withMaxRows(10_000).withTimeoutMillis(60_000).metrics(), "copies keep checked metrics");
+    }
+
+    @Test
+    void aLimitThatAMetricExceedsIsNamedInTheMessage() {
+        var e = assertThrows(Policy.PolicyException.class,
+                () -> Policy.parse(Policy.demo(), METRICS + "limits: {max_joins: 0}\n", "policy.yaml"));
+        assertTrue(e.getMessage().contains("metrics.revenue needs 1 join, but limits.max_joins is 0"), e.getMessage());
+        assertTrue(e.getMessage().startsWith("policy.yaml: "), "says which file");
+    }
+
+    @Test
     void tablesInPromptLimitIsAPolicySetting() throws Exception {
         assertEquals(30, Policy.demo().maxTablesInPrompt());
         assertEquals(5, Policy.parse(Policy.demo(), "limits: {max_tables_in_prompt: 5}", "t").maxTablesInPrompt());
