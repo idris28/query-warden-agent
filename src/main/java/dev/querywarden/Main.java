@@ -57,6 +57,15 @@ public final class Main {
             System.exit(4);
             return;
         }
+        if (List.of("serve", "ask", "repl").contains(cmd)
+                && (System.getenv("ANTHROPIC_API_KEY") == null || System.getenv("ANTHROPIC_API_KEY").isBlank())) {
+            // without it every question fails with a 401; say so now rather than on the first question
+            System.err.println("ANTHROPIC_API_KEY isn't set in this terminal, so questions can't be answered.\n"
+                    + "If it's in your shell profile, load it (for example: source ~/.zshrc), or set it with:\n"
+                    + "  export ANTHROPIC_API_KEY=\"sk-ant-...\"");
+            System.exit(4);
+            return;
+        }
         if (cmd.equals("init")) {
             System.exit(init(cfg, args));
             return;
