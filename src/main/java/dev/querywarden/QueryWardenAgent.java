@@ -196,12 +196,12 @@ public final class QueryWardenAgent {
 
     /** Runs a verified answer's SQL through the usual checks. Null if it no longer passes them. */
     private Result answerFromVerified(String question, VerifiedAnswers.Answer a, List<Attempt> attempts,
-                                      java.util.function.Consumer<Progress> progress) {
+                                      java.util.function.Consumer<Progress> progress, String user) {
         try {
             progress.accept(new Progress("checking", "Using a verified answer, checking it against the safety rules"));
             SqlValidator.ValidatedQuery vq = validator.validate(a.sql());
             progress.accept(new Progress("running", "Running the query (read-only)"));
-            SafeExecutor.QueryResult qr = executor.execute(vq.sql());
+            SafeExecutor.QueryResult qr = executor.execute(vq.sql(), user);
             attempts.add(new Attempt(a.sql(), "verified", "", vq.sql()));
             List<String> warnings = new ArrayList<>(vq.warnings());
             if (qr.truncated()) warnings.add("Result truncated to " + policy.maxRows() + " rows.");
@@ -222,22 +222,27 @@ public final class QueryWardenAgent {
      * Claude's (so a policy change since it was saved applies), runs read-only, and is audited.
      */
     public Result runSaved(String question, String sql, String client) {
-        return runChecked(question, sql, client, "The saved SQL no longer passes the safety rules: ",
+        return runSaved(question, sql, client, null);
+    }
+
+    /** As {@link #runSaved(String, String, String)}, for {@code user} (row-level security sees who it is). */
+    public Result runSaved(String question, String sql, String client, String user) {
+        return runChecked(question, sql, client, user, "The saved SQL no longer passes the safety rules: ",
                 "Saved question, run again without Claude.");
     }
 
     /** Runs SQL someone else wrote (an AI assistant over MCP) through the same checks; no Claude call. */
     public Result runSql(String sql, String client) {
-        return runChecked("(SQL written by an AI assistant)", sql, client, "Refused by the safety checks: ", "");
+        return runChecked("(SQL written by an AI assistant)", sql, client, null, "Refused by the safety checks: ", "");
     }
 
-    private Result runChecked(String question, String sql, String client, String refusedPrefix, String explanation) {
+    private Result runChecked(String question, String sql, String client, String user, String refusedPrefix, String explanation) {
         long start = System.nanoTime();
         List<Attempt> attempts = new ArrayList<>();
         Result res;
         try {
             SqlValidator.ValidatedQuery vq = validator.validate(sql);
-            SafeExecutor.QueryResult qr = executor.execute(vq.sql());
+            SafeExecutor.QueryResult qr = executor.execute(vq.sql(), user);
             attempts.add(new Attempt(sql, "saved", "", vq.sql()));
             List<String> warnings = new ArrayList<>(vq.warnings());
             if (qr.truncated()) warnings.add("Result truncated to " + policy.maxRows() + " rows.");
@@ -375,6 +380,15 @@ public final class QueryWardenAgent {
      */
     public Result ask(String question, String client, java.util.function.Consumer<Progress> progress,
                       List<Turn> history, boolean allowClarify) {
+        return ask(question, client, progress, history, allowClarify, null);
+    }
+
+    /**
+     * @param user the signed-in person on a shared page (null otherwise); the database sees it as
+     *             {@value SafeExecutor#USER_SETTING}, so row-level security can limit what each person sees
+     */
+    public Result ask(String question, String client, java.util.function.Consumer<Progress> progress,
+                      List<Turn> history, boolean allowClarify, String user) {
         long start = System.nanoTime();
         List<Attempt> attempts = new ArrayList<>();
         Result res;
@@ -384,7 +398,7 @@ public final class QueryWardenAgent {
         };
         Usage[] usage = {Usage.NONE};
         try {
-            res = run(question, attempts, safe, u -> usage[0] = usage[0].plus(u), cleanHistory(history), allowClarify);
+            res = run(question, attempts, safe, u -> usage[0] = usage[0].plus(u), cleanHistory(history), allowClarify, user);
         } catch (SqlGenerator.GeneratorException e) {
             errorDetail = e.getMessage();
             res = new Result(question, Status.FAILED, e.userMessage(), "", "", null, attempts, List.of(), Usage.NONE, null, "", null, List.of());
@@ -399,7 +413,7 @@ public final class QueryWardenAgent {
     }
 
     private Result run(String question, List<Attempt> attempts, java.util.function.Consumer<Progress> progress,
-                       java.util.function.Consumer<Usage> usage, List<Turn> history, boolean allowClarify) {
+                       java.util.function.Consumer<Usage> usage, List<Turn> history, boolean allowClarify, String user) {
         String blocked = checkInput(question);
         if (blocked != null) return new Result(question, Status.BLOCKED, blocked, "", "", null, attempts, List.of(), Usage.NONE, null, "", null, List.of());
 
@@ -408,7 +422,7 @@ public final class QueryWardenAgent {
         VerifiedAnswers library = verified;
         List<VerifiedAnswers.Match> matches = library == null ? List.of() : library.find(question, VerifiedAnswers.MAX_EXAMPLES);
         if ((history.isEmpty() || !looksLikeFollowUp(question)) && !matches.isEmpty() && matches.get(0).same()) {
-            Result direct = answerFromVerified(question, matches.get(0).answer(), attempts, progress);
+            Result direct = answerFromVerified(question, matches.get(0).answer(), attempts, progress, user);
             if (direct != null) return direct;
         }
         List<VerifiedAnswers.Match> examples = matches.stream()
@@ -479,7 +493,7 @@ public final class QueryWardenAgent {
                 progress.accept(new Progress("checking", "Checking the SQL against the safety rules"));
                 vq = validator.validate(sql);
                 progress.accept(new Progress("running", "Running the query (read-only)"));
-                qr = executor.execute(vq.sql());
+                qr = executor.execute(vq.sql(), user);
             } catch (SqlValidator.ValidationException | SafeExecutor.ExecutionException e) {
                 String kind = e instanceof SqlValidator.ValidationException ? "validation_error" : "execution_error";
                 attempts.add(new Attempt(sql, kind, e.getMessage(), ""));

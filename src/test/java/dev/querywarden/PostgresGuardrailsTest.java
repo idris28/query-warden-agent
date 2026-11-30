@@ -490,6 +490,42 @@ class PostgresGuardrailsTest {
         assertTrue(small3.userTurns.isEmpty(), "hard questions go straight to the large model");
     }
 
+    @Test
+    void eachPersonGetsTheirOwnRowsWhenTheDatabaseHasRowLevelSecurity() throws Exception {
+        try (var c = cfg.admin(); var st = c.createStatement()) {
+            st.execute("ALTER TABLE shop.customers ENABLE ROW LEVEL SECURITY");
+            // ann sees German customers, bob US ones; nobody signed in (the local page) sees everyone
+            st.execute("""
+                    CREATE POLICY qw_test_by_person ON shop.customers FOR SELECT USING (
+                      coalesce(current_setting('querywarden.user', true), '') = ''
+                      OR (current_setting('querywarden.user', true) = 'ann' AND country = 'DE')
+                      OR (current_setting('querywarden.user', true) = 'bob' AND country = 'US'))""");
+        }
+        try {
+            var agent = agent(new FakeGenerator(ok("SELECT country, COUNT(*) AS n FROM customers GROUP BY country"),
+                    ok("SELECT country, COUNT(*) AS n FROM customers GROUP BY country"),
+                    ok("SELECT country, COUNT(*) AS n FROM customers GROUP BY country")), null);
+            var ann = agent.ask("customers per country", "web", p -> { }, List.of(), true, "ann");
+            var bob = agent.ask("customers per country", "web", p -> { }, List.of(), true, "bob");
+            var local = agent.ask("customers per country", "web", p -> { }, List.of(), true, null);
+            assertEquals(1, ann.result().rows().size(), ann.result().rows().toString());
+            assertEquals("DE", ann.result().rows().get(0).get(0));
+            assertEquals("US", bob.result().rows().get(0).get(0));
+            assertTrue(local.result().rows().size() > 2, "without a person the rule shows everything");
+
+            var saved = agent.runSaved("q", "SELECT COUNT(*) FROM customers WHERE country = 'US'", "web", "ann");
+            assertEquals(0L, ((Number) saved.result().rows().get(0).get(0)).longValue(), "saved questions run as the person too");
+            var trick = agent.runSaved("q", "SELECT set_config('querywarden.user', 'bob', true) FROM customers", "web", "ann");
+            assertEquals(QueryWardenAgent.Status.BLOCKED, trick.status(), "a query can't change who it runs as");
+            assertTrue(Doctor.check(cfg, POLICY).stream().anyMatch(f -> f.message().startsWith("Row-level security is on for: customers")));
+        } finally {
+            try (var c = cfg.admin(); var st = c.createStatement()) {
+                st.execute("DROP POLICY qw_test_by_person ON shop.customers");
+                st.execute("ALTER TABLE shop.customers DISABLE ROW LEVEL SECURITY");
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ MCP server
     static com.fasterxml.jackson.databind.JsonNode mcp(McpServer server, String json) throws Exception {
         return server.handleLine(json);

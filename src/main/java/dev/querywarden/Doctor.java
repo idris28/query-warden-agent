@@ -57,6 +57,7 @@ public final class Doctor {
             reads(c, policy, out);
             policyMatchesDatabase(c, policy, out);
             metrics(c, policy, out);
+            rowSecurity(c, policy, out);
         } catch (SQLException e) {
             out.add(new Finding(Level.FAIL, "A check couldn't run, so the result is incomplete: " + firstLine(e.getMessage())));
         }
@@ -221,6 +222,26 @@ public final class Doctor {
             c.setReadOnly(ro);
         }
         if (ok == policy.metrics().size()) out.add(pass("All " + ok + " metrics run."));
+    }
+
+    /**
+     * Which allowed tables have row-level security, so it is visible whether a shared page gives each
+     * person their own rows (rules that read the {@value SafeExecutor#USER_SETTING} setting).
+     */
+    static void rowSecurity(Connection c, Policy policy, List<Finding> out) throws SQLException {
+        List<String> on = new ArrayList<>();
+        try (var ps = c.prepareStatement("""
+                SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = ? AND c.relrowsecurity ORDER BY 1""")) {
+            ps.setString(1, policy.schema());
+            try (var rs = ps.executeQuery()) {
+                while (rs.next()) if (policy.tableAllowed(rs.getString(1))) on.add(rs.getString(1));
+            }
+        }
+        out.add(pass(on.isEmpty()
+                ? "No row-level security on the allowed tables: everyone who signs in sees the same rows."
+                : "Row-level security is on for: " + String.join(", ", on)
+                        + " (rules can use current_setting('" + SafeExecutor.USER_SETTING + "', true) for who is asking)."));
     }
 
     // ------------------------------------------------------------------ helpers

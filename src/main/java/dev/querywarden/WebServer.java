@@ -92,7 +92,7 @@ public final class WebServer {
             + "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
             + "frame-ancestors 'none'";
 
-    private static final ObjectMapper JSON = new ObjectMapper();
+    static final ObjectMapper JSON = new ObjectMapper();
 
     /**
      * Everything that depends on the policy and the database: swapped as a whole when either changes
@@ -101,13 +101,16 @@ public final class WebServer {
     public record Runtime(QueryWardenAgent agent, Policy policy, List<Database.TableInfo> tables, Examples examples,
                           String policySource, java.time.Instant loadedAt, VerifiedAnswers verified) {}
 
-    private final Supplier<Runtime> runtime;
-    private final DataSource agentConnections;
-    private final AiHelper ai;
-    private final Options options;
+    final Supplier<Runtime> runtime;
+    final DataSource agentConnections;
+    final AiHelper ai;
+    final Options options;
+    final SettingsRoutes settingsRoutes = new SettingsRoutes(this);
+    final SavedRoutes savedRoutes = new SavedRoutes(this);
+    final ReviewRoutes reviewRoutes = new ReviewRoutes(this);
     private final Semaphore inFlight;
     private final Map<String, Deque<Long>> recentByClient = new HashMap<>();
-    private volatile int boundPort;
+    volatile int boundPort;
 
     /** Without AI help: examples only from the policy, no summaries or follow-ups. */
     public WebServer(QueryWardenAgent agent, Policy policy, DataSource agentConnections,
@@ -158,24 +161,24 @@ public final class WebServer {
             config.routes.get("/api/health", this::health);
             config.routes.get("/api/me", this::me);
             config.routes.get("/api/schema", this::schema);
-            config.routes.get("/api/settings", this::settings);
+            config.routes.get("/api/settings", settingsRoutes::settings);
             config.routes.post("/api/ask", this::ask);
             config.routes.post("/api/ask/stream", this::askStream);
             config.routes.post("/api/examples/refresh", this::refreshExamples);
-            config.routes.post("/api/feedback", this::giveFeedback);
-            config.routes.get("/api/review", this::review);
-            config.routes.post("/api/review/try", this::trySql);
-            config.routes.post("/api/review/verify", this::verify);
-            config.routes.post("/api/review/dismiss", this::dismiss);
-            config.routes.post("/api/review/remove", this::removeVerified);
-            config.routes.get("/api/settings/edit", this::editableSettings);
-            config.routes.post("/api/settings/preview", ctx -> changeSettings(ctx, false));
-            config.routes.post("/api/settings/save", ctx -> changeSettings(ctx, true));
-            config.routes.post("/api/settings/undo", this::undoSettings);
-            config.routes.get("/api/saved", this::listSaved);
-            config.routes.post("/api/saved", this::addSaved);
-            config.routes.post("/api/saved/run", this::runSaved);
-            config.routes.post("/api/saved/remove", this::removeSaved);
+            config.routes.post("/api/feedback", reviewRoutes::giveFeedback);
+            config.routes.get("/api/review", reviewRoutes::review);
+            config.routes.post("/api/review/try", reviewRoutes::trySql);
+            config.routes.post("/api/review/verify", reviewRoutes::verify);
+            config.routes.post("/api/review/dismiss", reviewRoutes::dismiss);
+            config.routes.post("/api/review/remove", reviewRoutes::removeVerified);
+            config.routes.get("/api/settings/edit", settingsRoutes::editableSettings);
+            config.routes.post("/api/settings/preview", ctx -> settingsRoutes.changeSettings(ctx, false));
+            config.routes.post("/api/settings/save", ctx -> settingsRoutes.changeSettings(ctx, true));
+            config.routes.post("/api/settings/undo", settingsRoutes::undoSettings);
+            config.routes.get("/api/saved", savedRoutes::listSaved);
+            config.routes.post("/api/saved", savedRoutes::addSaved);
+            config.routes.post("/api/saved/run", savedRoutes::runSaved);
+            config.routes.post("/api/saved/remove", savedRoutes::removeSaved);
             config.routes.exception(Exception.class, (e, ctx) -> {
                 System.err.println("web: unexpected error on " + ctx.path() + ": " + e);
                 json(ctx, 500, Map.of("status", "failed", "message", "Something went wrong on the server."));
@@ -264,13 +267,13 @@ public final class WebServer {
     }
 
     /** Who is asking: "web alice@10.0.0.5" when shared, "web 127.0.0.1" locally. For the audit log. */
-    private static String client(Context ctx) {
+    static String client(Context ctx) {
         Object user = ctx.attribute("user");
         return "web " + (user == null ? "" : user + "@") + ctx.ip();
     }
 
     /** Rate limits apply per person when shared, per address locally. */
-    private static String limitKey(Context ctx) {
+    static String limitKey(Context ctx) {
         Object user = ctx.attribute("user");
         return user == null ? ctx.ip() : "user:" + user;
     }
@@ -306,9 +309,9 @@ public final class WebServer {
         out.put("name", ctx.attribute("user"));
         out.put("sharing", options.sharing());
         out.put("reviewer", isReviewer(ctx));
-        out.put("saved", saved != null);
-        out.put("can_edit_settings", !editableKeys(ctx).isEmpty());
-        out.put("feedback", feedback != null);
+        out.put("saved", savedRoutes.saved != null);
+        out.put("can_edit_settings", !settingsRoutes.editableKeys(ctx).isEmpty());
+        out.put("feedback", reviewRoutes.feedback != null);
         json(ctx, 200, out);
     }
 
@@ -433,7 +436,7 @@ public final class WebServer {
         long start = System.nanoTime();
         QueryWardenAgent.Result r;
         try {
-            r = rt.agent().ask(question, client, p -> { }, req.history(), !req.clarified());
+            r = rt.agent().ask(question, client, p -> { }, req.history(), !req.clarified(), signedIn(ctx));
         } finally {
             inFlight.release();
         }
@@ -476,7 +479,7 @@ public final class WebServer {
             long start = System.nanoTime();
             QueryWardenAgent.Result r = rt.agent().ask(question, client,
                     p -> send.accept(Map.of("type", "progress", "stage", p.stage(), "text", p.text())), req.history(),
-                    !req.clarified());
+                    !req.clarified(), signedIn(ctx));
             Map<String, Object> result = new LinkedHashMap<>(toJson(r, (System.nanoTime() - start) / 1_000_000));
             result.put("type", "result");
             send.accept(result);
@@ -500,108 +503,24 @@ public final class WebServer {
         }
     }
 
-    // ------------------------------------------------------------------ read-only settings
-    private volatile String policySource = "not given";
-    private volatile ModelSettings models = ModelSettings.defaults();
-    private volatile boolean fallbacksRequested = true;
-    private volatile Supplier<Map<String, Object>> liveStatus = () -> Map.of("enabled", false);
+    // ------------------------------------------------------------------ examples, and wiring up the other areas
+    // Settings, saved questions and feedback live in SettingsRoutes, SavedRoutes and ReviewRoutes; the
+    // with… methods below hand them what they need.
     private volatile Supplier<Examples> exampleRefresher = null;
 
     /** Live reload status for the settings panel, and how to fetch a fresh set of example questions. */
     public WebServer withLive(Supplier<Map<String, Object>> status, Supplier<Examples> refresher) {
-        this.liveStatus = status;
+        settingsRoutes.liveStatus = status;
         this.exampleRefresher = refresher;
         return this;
     }
 
     /** What the settings panel shows about where the policy came from and which models answer. */
     public WebServer withInfo(String policySource, ModelSettings models, boolean fallbacksRequested) {
-        this.policySource = policySource;
-        this.models = models;
-        this.fallbacksRequested = fallbacksRequested;
+        settingsRoutes.policySource = policySource;
+        settingsRoutes.models = models;
+        settingsRoutes.fallbacksRequested = fallbacksRequested;
         return this;
-    }
-
-    /**
-     * The settings in effect, for the page's read-only Settings panel. Never includes secrets (API key,
-     * database passwords or URL). Blocked columns are counted, not named: their names are kept out of
-     * the page just as they are kept out of what Claude sees.
-     */
-    private void settings(Context ctx) {
-        Runtime rt = runtime.get();
-        List<Map<String, Object>> blocked = new ArrayList<>();
-        rt.policy().blockedColumns().entrySet().stream().sorted(Map.Entry.comparingByKey())
-                .filter(e -> !e.getValue().isEmpty() && rt.policy().tableAllowed(e.getKey()))
-                .forEach(e -> blocked.add(Map.of("table", e.getKey(), "count", e.getValue().size())));
-
-        Map<String, Object> limits = new LinkedHashMap<>();
-        limits.put("max_rows", rt.policy().maxRows());
-        limits.put("timeout_ms", rt.policy().timeoutMillis());
-        limits.put("max_joins", rt.policy().maxJoins());
-        limits.put("max_selects", rt.policy().maxSelects());
-        limits.put("max_question_chars", rt.policy().maxQuestionChars());
-        limits.put("max_sql_chars", rt.policy().maxSqlChars());
-        limits.put("max_tables_in_prompt", rt.policy().maxTablesInPrompt());
-
-        Map<String, Object> pol = new LinkedHashMap<>();
-        pol.put("source", rt.policySource() != null ? rt.policySource() : policySource);
-        pol.put("loaded_at", rt.loadedAt().toString());
-        pol.put("schema", rt.policy().schema());
-        pol.put("allowed_tables", rt.policy().allowedTables().stream().sorted().toList());
-        pol.put("blocked_columns", blocked);
-        pol.put("masked_columns", rt.policy().maskedColumns().stream().sorted().toList());
-        pol.put("blocked_functions", rt.policy().blockedFunctions().size());
-        pol.put("limits", limits);
-        pol.put("examples_source", rt.examples().source());
-        pol.put("share_results_with_ai", rt.policy().shareResultsWithAi());
-        pol.put("definitions", rt.policy().definitions());
-        pol.put("share_category_values", rt.policy().shareCategoryValues());
-        pol.put("ask_clarifying_questions", rt.policy().askClarifyingQuestions());
-        Map<String, Object> metrics = new LinkedHashMap<>();
-        rt.policy().metrics().forEach((name, m) -> metrics.put(name, Map.of("description", m.description(),
-                "sql", m.query(name), "time_column", m.timeColumn())));
-        pol.put("metrics", metrics);
-        pol.put("tables_per_question", rt.tables().size() > rt.policy().maxTablesInPrompt()
-                ? "the most relevant " + rt.policy().maxTablesInPrompt() + " of " + rt.tables().size()
-                : "all " + rt.tables().size());
-
-        Map<String, Object> ai = new LinkedHashMap<>();
-        ModelSettings models = currentModels();
-        ai.put("sql_model", models.sqlModel());
-        ai.put("sql_effort", models.sqlEffort());
-        ai.put("helper_model", models.helperModel());
-        ai.put("helper_effort", models.helperEffort());
-        ai.put("sql_small_model", models.routing() ? models.sqlSmallModel() : "");
-        ai.put("sql_small_effort", models.sqlSmallEffort());
-        ai.put("helper_enabled", this.ai != AiHelper.NONE);
-        ai.put("refusal_fallback_sql", fallbacksRequested && ModelSettings.supportsServerFallback(models.sqlModel()));
-        ai.put("refusal_fallback_helper", fallbacksRequested && ModelSettings.supportsServerFallback(models.helperModel()));
-
-        Map<String, Object> web = new LinkedHashMap<>();
-        web.put("address", options.host() + ":" + boundPort);
-        web.put("local_only", !options.sharing());
-        web.put("signed_in_as", ctx.attribute("user"));
-        try {
-            web.put("people", options.sharing() ? options.users().list().size() : 0);
-        } catch (java.io.IOException e) {
-            web.put("people", 0);
-        }
-        web.put("questions_per_minute", options.perClientPerMinute());
-        web.put("questions_at_once", options.maxInFlight());
-
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("policy", pol);
-        out.put("models", ai);
-        out.put("web", web);
-        out.put("live", liveStatus.get());
-        out.put("undo_available", editor != null && !options.sharing() && editor.backupCount() > 0);
-        out.put("how_to_change", editor != null
-                ? "Changes made here are saved to " + editor.file().getFileName() + " (with a backup) and apply within seconds. "
-                        + "You can also edit the file directly; it is picked up within 30 seconds."
-                : Boolean.TRUE.equals(liveStatus.get().get("enabled"))
-                        ? "Edit policy.yaml and it is picked up within 30 seconds."
-                        : "Edit policy.yaml (rules) or the QW_* environment variables (models), then restart `querywarden serve`.");
-        json(ctx, 200, out);
     }
 
     /**
@@ -634,304 +553,48 @@ public final class WebServer {
         json(ctx, 200, Map.of("examples", e.questions(), "examples_source", e.source()));
     }
 
-    // ------------------------------------------------------------------ changing settings from the page
-    private volatile PolicyEditor editor = null;
-    private volatile ModelSwitch modelSwitch = null;
-    private volatile Runnable applyNow = () -> { };
-
     /** Lets the Settings panel change policy.yaml (through {@code editor}) and the models, applying them at once. */
     public WebServer withEditing(PolicyEditor editor, ModelSwitch models, Runnable applyNow) {
-        this.editor = editor;
-        this.modelSwitch = models;
-        this.applyNow = applyNow == null ? () -> { } : applyNow;
+        settingsRoutes.editor = editor;
+        settingsRoutes.modelSwitch = models;
+        settingsRoutes.applyNow = applyNow == null ? () -> { } : applyNow;
         return this;
     }
-
-    private ModelSettings currentModels() {
-        return modelSwitch != null ? modelSwitch.current() : models;
-    }
-
-    /**
-     * What this person may change: on the page that only runs on this computer, everything; on a shared
-     * page, reviewers may change definitions, metrics, examples, clarifying questions and limits, while
-     * the rules about what data can be seen and the models stay with the computer's owner.
-     */
-    private Set<String> editableKeys(Context ctx) {
-        if (editor == null) return Set.of();
-        if (!options.sharing()) {
-            Set<String> all = new java.util.TreeSet<>(PolicyEditor.CONTENT_KEYS);
-            all.addAll(PolicyEditor.RULE_KEYS);
-            return all;
-        }
-        return isReviewer(ctx) ? PolicyEditor.CONTENT_KEYS : Set.of();
-    }
-
-    private boolean modelsEditable() {
-        return modelSwitch != null && !options.sharing();
-    }
-
-    private void editableSettings(Context ctx) throws Exception {
-        Set<String> keys = editableKeys(ctx);
-        if (keys.isEmpty()) {
-            json(ctx, 403, failed(editor == null ? "Settings can't be changed here." : "Only reviewers can change settings."));
-            return;
-        }
-        String text = java.nio.file.Files.readString(editor.file());
-        Policy current = currentPolicy(text);
-        var values = PolicyEditor.values(current);
-        values.retain(keys);
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("status", "ok");
-        out.put("file", editor.file().getFileName().toString());
-        out.put("editable", keys);
-        out.put("values", values);
-        out.put("backups", editor.backupCount());
-        out.put("models_editable", modelsEditable());
-        if (modelsEditable()) {
-            ModelSettings m = modelSwitch.current();
-            Map<String, Object> mv = new LinkedHashMap<>(m.pageValues());
-            mv.put("saved_on_page", modelSwitch.savedOnPage());
-            out.put("models", mv);
-            out.put("model_choices", List.of("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2",
-                    "claude-opus-5", "claude-sonnet-5"));
-            out.put("efforts", List.of("low", "medium", "high", "xhigh", "max"));
-        }
-        if (keys.contains("allowed_tables")) out.put("tables", tablesInSchema(current.schema()));
-        json(ctx, 200, out);
-    }
-
-    /** The policy as the file says now (the runtime's copy if the file is broken). */
-    private Policy currentPolicy(String text) {
-        try {
-            return Policy.parse(text, editor.file().getFileName().toString());
-        } catch (Policy.PolicyException e) {
-            return runtime.get().policy();
-        }
-    }
-
-    /** Every table and view in the schema with its column names, allowed or not (names only, no data). */
-    private List<Map<String, Object>> tablesInSchema(String schema) {
-        List<Map<String, Object>> out = new ArrayList<>();
-        String sql = """
-                SELECT c.relname, a.attname FROM pg_catalog.pg_class c
-                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
-                WHERE n.nspname = ? AND c.relkind IN ('r', 'v', 'm', 'p')
-                ORDER BY c.relname, a.attnum""";
-        try (var c = agentConnections.getConnection(); var ps = c.prepareStatement(sql)) {
-            ps.setString(1, schema);
-            Map<String, List<String>> cols = new LinkedHashMap<>();
-            try (var rs = ps.executeQuery()) {
-                while (rs.next()) cols.computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(rs.getString(2));
-            }
-            cols.forEach((t, cs) -> out.add(Map.of("name", t, "columns", cs)));
-        } catch (java.sql.SQLException e) {
-            System.err.println("web: couldn't list the tables of " + schema + ": " + e.getMessage());
-        }
-        return out;
-    }
-
-    private void changeSettings(Context ctx, boolean save) throws Exception {
-        Set<String> keys = editableKeys(ctx);
-        if (keys.isEmpty()) { json(ctx, 403, failed("Only reviewers can change settings.")); return; }
-        JsonNode b = jsonBody(ctx);
-        if (b == null) return;
-        if (!allow(limitKey(ctx))) { json(ctx, 429, failed("Too many requests. Please wait a moment.")); return; }
-        String text = java.nio.file.Files.readString(editor.file());
-        Policy current = currentPolicy(text);
-        PolicyEditor.Edit edit;
-        List<PolicyEditor.Change> modelChanges = new ArrayList<>();
-        Map<String, String> wantModels = new LinkedHashMap<>();
-        try {
-            edit = PolicyEditor.apply(text, current, b.has("policy") ? b.get("policy") : JSON.createObjectNode(), keys);
-            JsonNode m = b.get("models");
-            if (m != null && !m.isNull()) {
-                if (!modelsEditable()) throw new IllegalArgumentException("Models can only be changed on the computer QueryWarden runs on.");
-                ModelSettings now = modelSwitch.current();
-                for (var e : now.pageValues().entrySet()) {
-                    String k = e.getKey(), was = e.getValue();
-                    String v = m.path(k).asText("").strip();
-                    if (!v.isEmpty() && !v.equals(was)) {
-                        wantModels.put(k, v);
-                        modelChanges.add(new PolicyEditor.Change("models", k.replace('_', ' ') + ": " + was + " → " + v, false));
-                    }
-                }
-                if (!wantModels.isEmpty()) now.with(wantModels);   // check before saving anything
-            }
-        } catch (Policy.PolicyException | IllegalArgumentException e) {
-            json(ctx, 200, Map.of("status", "invalid", "message", e.getMessage()));
-            return;
-        }
-        List<PolicyEditor.Change> all = new ArrayList<>(edit.changes());
-        all.addAll(modelChanges);
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("changes", all.stream().map(c -> Map.of("key", c.key(), "text", c.text(), "widens", c.widens())).toList());
-        out.put("needs_confirm", edit.widens());
-        out.put("grants_note", edit.touchesRules()
-                ? "The database user's permissions don't change by themselves: run `querywarden grants` and apply the SQL, "
-                        + "then `querywarden doctor` to check." : "");
-        if (!save || all.isEmpty()) {
-            out.put("status", all.isEmpty() ? "unchanged" : "ok");
-            json(ctx, 200, out);
-            return;
-        }
-        if (edit.widens() && !b.path("confirm").asBoolean(false)) {
-            out.put("status", "confirm");
-            out.put("message", "These changes let more data be seen or leave this computer. Confirm to save them.");
-            json(ctx, 200, out);
-            return;
-        }
-        if (!edit.changes().isEmpty()) out.put("backup", editor.save(edit, who(ctx)));
-        if (!wantModels.isEmpty()) modelSwitch.save(wantModels);
-        applyNow.run();
-        out.put("status", "ok");
-        json(ctx, 200, out);
-    }
-
-    private void undoSettings(Context ctx) throws Exception {
-        if (editableKeys(ctx).isEmpty()) { json(ctx, 403, failed("Only reviewers can change settings.")); return; }
-        // a backup may differ in any section, rules included, so only the computer's owner can restore one
-        if (options.sharing()) { json(ctx, 403, failed("Undo is only available on the computer QueryWarden runs on.")); return; }
-        try {
-            String text = java.nio.file.Files.readString(editor.file());
-            var changes = editor.undo(who(ctx), currentPolicy(text));
-            applyNow.run();
-            json(ctx, 200, Map.of("status", "ok", "changes",
-                    changes.stream().map(c -> Map.of("key", c.key(), "text", c.text(), "widens", c.widens())).toList()));
-        } catch (IllegalStateException | Policy.PolicyException e) {
-            json(ctx, 200, Map.of("status", "invalid", "message", e.getMessage()));
-        }
-    }
-
-    // ------------------------------------------------------------------ saved questions and alerts
-    private volatile SavedScheduler saved = null;
 
     /** Saved questions, their schedules and alerts (null: turned off). */
     public WebServer withSaved(SavedScheduler scheduler) {
-        this.saved = scheduler;
+        savedRoutes.saved = scheduler;
         return this;
     }
-
-    private void listSaved(Context ctx) {
-        if (saved == null) { json(ctx, 404, failed("Saved questions are turned off.")); return; }
-        String me = who(ctx);
-        boolean reviewer = isReviewer(ctx);
-        List<Map<String, Object>> items = new ArrayList<>();
-        for (var s : saved.store().list()) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("id", s.id());
-            m.put("name", s.name());
-            m.put("question", s.question());
-            m.put("sql", s.sql());
-            m.put("owner", s.owner());
-            m.put("created", s.created());
-            m.put("schedule", s.schedule());
-            m.put("alert", s.alert() == null ? null : s.alert().describe());
-            m.put("last_run", s.lastRun());
-            m.put("last_status", s.lastStatus());
-            m.put("last_value", s.lastValue());
-            m.put("alerting", s.alerting());
-            m.put("last_message", s.lastMessage());
-            m.put("can_remove", reviewer || s.owner().equals(me));
-            items.add(m);
-        }
-        List<Map<String, Object>> alerts = new ArrayList<>();
-        for (var a : saved.recentAlerts(20))
-            alerts.add(Map.of("at", a.at(), "saved_id", a.savedId(), "name", a.name(), "message", a.message()));
-        json(ctx, 200, Map.of("saved", items, "alerts", alerts, "webhook", saved.webhookConfigured()));
-    }
-
-    private void addSaved(Context ctx) throws Exception {
-        if (saved == null) { json(ctx, 404, failed("Saved questions are turned off.")); return; }
-        JsonNode b = jsonBody(ctx);
-        if (b == null) return;
-        if (!allow(limitKey(ctx))) { json(ctx, 429, failed("Too many requests. Please wait a moment.")); return; }
-        Runtime rt = runtime.get();
-        String question, sql, name, schedule;
-        SavedQuestions.Alert alert = null;
-        try {
-            question = text(b, "question", rt.policy().maxQuestionChars());
-            sql = text(b, "sql", rt.policy().maxSqlChars());
-            name = text(b, "name", SavedQuestions.MAX_NAME_CHARS);
-            schedule = text(b, "schedule", 40);
-            JsonNode a = b.get("alert");
-            if (a != null && !a.isNull()) {
-                if (!a.isObject()) throw new IllegalArgumentException("alert");
-                JsonNode v = a.get("value");
-                if (v != null && !v.isNull() && !v.isNumber()) throw new IllegalArgumentException("The alert value must be a number.");
-                alert = new SavedQuestions.Alert(text(a, "column", 63), text(a, "op", 10),
-                        v == null || v.isNull() ? null : v.asDouble());
-            }
-            if (question.isBlank() || sql.isBlank()) throw new IllegalArgumentException("A saved question needs a question and its SQL.");
-            schedule = SavedQuestions.Schedule.normalise(schedule);
-        } catch (IllegalArgumentException e) {
-            String m = e.getMessage();
-            json(ctx, 400, failed(m != null && m.contains(" ") ? m : "Saving needs a question, its SQL and a valid schedule."));
-            return;
-        }
-        try {
-            new SqlValidator(rt.policy()).validate(sql);   // the same checks as every query; checked again on each run
-        } catch (SqlValidator.ValidationException e) {
-            json(ctx, 200, Map.of("status", "rejected", "message", e.getMessage()));
-            return;
-        }
-        var s = saved.store().add(name, question, sql, who(ctx), schedule, alert);
-        json(ctx, 200, Map.of("status", "ok", "id", s.id(), "schedule", s.schedule()));
-    }
-
-    /** Runs a saved question now, for the dashboard. Doesn't change its alert state (only scheduled runs do). */
-    private void runSaved(Context ctx) throws Exception {
-        if (saved == null) { json(ctx, 404, failed("Saved questions are turned off.")); return; }
-        JsonNode b = jsonBody(ctx);
-        if (b == null) return;
-        if (!allow(limitKey(ctx))) { json(ctx, 429, failed("Too many requests. Please wait a moment.")); return; }
-        String id = b.path("id").asText("");
-        var s = saved.store().get(id);
-        if (s.isEmpty()) { json(ctx, 404, failed("That saved question no longer exists.")); return; }
-        long start = System.nanoTime();
-        var r = runtime.get().agent().runSaved(s.get().question(), s.get().sql(), client(ctx));
-        Map<String, Object> out = new LinkedHashMap<>(toJson(r, (System.nanoTime() - start) / 1_000_000));
-        out.put("id", id);
-        json(ctx, 200, out);
-    }
-
-    private void removeSaved(Context ctx) throws Exception {
-        if (saved == null) { json(ctx, 404, failed("Saved questions are turned off.")); return; }
-        JsonNode b = jsonBody(ctx);
-        if (b == null) return;
-        var s = saved.store().get(b.path("id").asText(""));
-        if (s.isEmpty()) { json(ctx, 404, failed("That saved question no longer exists.")); return; }
-        if (!isReviewer(ctx) && !s.get().owner().equals(who(ctx))) {
-            json(ctx, 403, failed("Only the person who saved it, or a reviewer, can remove it."));
-            return;
-        }
-        saved.store().remove(s.get().id());
-        json(ctx, 200, Map.of("status", "ok"));
-    }
-
-    // ------------------------------------------------------------------ feedback and verified answers
-    private volatile FeedbackStore feedback = null;
 
     /** Where "Correct" / "Wrong" feedback is kept (null: feedback is off). */
     public WebServer withFeedback(FeedbackStore store) {
-        this.feedback = store;
+        reviewRoutes.feedback = store;
         return this;
     }
 
+    // ------------------------------------------------------------------ helpers shared with the route classes
+
     /** Locally the one user is the owner and reviews; when shared, only people added with --reviewer. */
-    private boolean isReviewer(Context ctx) {
+    boolean isReviewer(Context ctx) {
         if (!options.sharing()) return true;
         Object user = ctx.attribute("user");
         return user != null && options.users().isReviewer(user.toString());
     }
 
-    private static String who(Context ctx) {
+    /** The signed-in person on a shared page, or null (this-computer-only page): who the database sees. */
+    static String signedIn(Context ctx) {
+        Object user = ctx.attribute("user");
+        return user == null ? null : user.toString();
+    }
+
+    static String who(Context ctx) {
         Object user = ctx.attribute("user");
         return user == null ? "local user" : user.toString();
     }
 
     /** Reads a small JSON body; replies with an error and returns null if it isn't one. */
-    private JsonNode jsonBody(Context ctx) {
+    static JsonNode jsonBody(Context ctx) {
         String type = ctx.contentType() == null ? "" : ctx.contentType().toLowerCase(Locale.ROOT);
         if (!type.startsWith("application/json")) {
             json(ctx, 415, failed("Send JSON."));
@@ -947,131 +610,11 @@ public final class WebServer {
         }
     }
 
-    private static String text(JsonNode b, String key, int max) {
+    static String text(JsonNode b, String key, int max) {
         JsonNode n = b.get(key);
         if (n == null || n.isNull()) return "";
         if (!n.isTextual() || n.asText().length() > max) throw new IllegalArgumentException(key);
         return n.asText();
-    }
-
-    private void giveFeedback(Context ctx) throws Exception {
-        if (feedback == null) { json(ctx, 404, failed("Feedback is turned off.")); return; }
-        JsonNode b = jsonBody(ctx);
-        if (b == null) return;
-        if (!allow(limitKey(ctx))) { json(ctx, 429, failed("Too many requests. Please wait a moment.")); return; }
-        Policy policy = runtime.get().policy();
-        try {
-            String rating = text(b, "rating", 10);
-            String question = text(b, "question", policy.maxQuestionChars());
-            if (question.isBlank()) throw new IllegalArgumentException("question");
-            var item = feedback.add(who(ctx), question, text(b, "interpreted_question", policy.maxQuestionChars()),
-                    text(b, "sql", policy.maxSqlChars()), rating, text(b, "comment", FeedbackStore.MAX_COMMENT_CHARS));
-            json(ctx, 200, Map.of("status", "ok", "id", item.id()));
-        } catch (IllegalArgumentException e) {
-            json(ctx, 400, failed("Feedback needs a question and a rating of up or down."));
-        }
-    }
-
-    private boolean requireReviewer(Context ctx) {
-        if (isReviewer(ctx)) return true;
-        json(ctx, 403, failed("Only reviewers can do this."));
-        return false;
-    }
-
-    private void review(Context ctx) throws Exception {
-        if (!requireReviewer(ctx)) return;
-        Runtime rt = runtime.get();
-        List<Map<String, Object>> open = new ArrayList<>();
-        if (feedback != null) {
-            for (var i : feedback.open()) {
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("id", i.id());
-                m.put("at", i.at());
-                m.put("user", i.user());
-                m.put("question", i.question());
-                m.put("interpreted_question", i.interpreted());
-                m.put("sql", i.sql());
-                m.put("rating", i.rating());
-                m.put("comment", i.comment());
-                open.add(m);
-            }
-        }
-        List<Map<String, Object>> verified = new ArrayList<>();
-        if (rt.verified() != null) {
-            for (var a : rt.verified().list()) {
-                verified.add(Map.of("id", a.id(), "question", a.question(), "sql", a.sql(), "verified_by", a.verifiedBy(),
-                        "verified_at", a.verifiedAt(), "notes", a.notes()));
-            }
-        }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("feedback", open);
-        out.put("verified", verified);
-        out.put("verified_file", rt.verified() == null ? null : rt.verified().file().getFileName().toString());
-        json(ctx, 200, out);
-    }
-
-    /** Runs SQL through the usual checks and the read-only user, for reviewers editing an answer. */
-    private void trySql(Context ctx) throws Exception {
-        if (!requireReviewer(ctx)) return;
-        JsonNode b = jsonBody(ctx);
-        if (b == null) return;
-        Runtime rt = runtime.get();
-        try {
-            var vq = new SqlValidator(rt.policy()).validate(text(b, "sql", rt.policy().maxSqlChars()));
-            var qr = new SafeExecutor(agentConnections, rt.policy()).execute(vq.sql());
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("status", "ok");
-            out.put("sql", vq.sql());
-            out.put("columns", qr.columns());
-            out.put("rows", qr.rows().subList(0, Math.min(20, qr.rows().size())));
-            out.put("row_count", qr.rows().size());
-            json(ctx, 200, out);
-        } catch (SqlValidator.ValidationException | SafeExecutor.ExecutionException e) {
-            json(ctx, 200, Map.of("status", "rejected", "message", e.getMessage()));
-        } catch (IllegalArgumentException e) {
-            json(ctx, 400, failed("SQL is missing or too long."));
-        }
-    }
-
-    /** Saves a question and its SQL as verified (after checking that the SQL passes and runs). */
-    private void verify(Context ctx) throws Exception {
-        if (!requireReviewer(ctx)) return;
-        JsonNode b = jsonBody(ctx);
-        if (b == null) return;
-        Runtime rt = runtime.get();
-        if (rt.verified() == null) { json(ctx, 404, failed("Verified answers aren't available here.")); return; }
-        try {
-            String question = text(b, "question", rt.policy().maxQuestionChars());
-            String sql = text(b, "sql", rt.policy().maxSqlChars());
-            if (question.isBlank() || sql.isBlank()) throw new IllegalArgumentException();
-            var vq = new SqlValidator(rt.policy()).validate(sql);
-            new SafeExecutor(agentConnections, rt.policy()).execute(vq.sql());
-            var saved = rt.verified().add(question, sql, who(ctx), text(b, "notes", 500));
-            String fid = text(b, "feedback_id", 40);
-            if (!fid.isBlank() && feedback != null) feedback.resolve(fid, "verified", who(ctx));
-            json(ctx, 200, Map.of("status", "ok", "id", saved.id()));
-        } catch (SqlValidator.ValidationException | SafeExecutor.ExecutionException e) {
-            json(ctx, 200, Map.of("status", "rejected", "message", "Not saved: " + e.getMessage()));
-        } catch (IllegalArgumentException e) {
-            json(ctx, 400, failed("A verified answer needs a question and its SQL."));
-        }
-    }
-
-    private void dismiss(Context ctx) throws Exception {
-        if (!requireReviewer(ctx)) return;
-        JsonNode b = jsonBody(ctx);
-        if (b == null) return;
-        boolean ok = feedback != null && feedback.resolve(text(b, "feedback_id", 40), "dismissed", who(ctx));
-        json(ctx, ok ? 200 : 404, ok ? Map.of("status", "ok") : failed("No such feedback."));
-    }
-
-    private void removeVerified(Context ctx) throws Exception {
-        if (!requireReviewer(ctx)) return;
-        JsonNode b = jsonBody(ctx);
-        if (b == null) return;
-        Runtime rt = runtime.get();
-        boolean ok = rt.verified() != null && rt.verified().remove(text(b, "id", 40));
-        json(ctx, ok ? 200 : 404, ok ? Map.of("status", "ok") : failed("No such verified answer."));
     }
 
     /** Sliding one-minute window per client. */
@@ -1113,11 +656,11 @@ public final class WebServer {
         return out;
     }
 
-    private static Map<String, Object> failed(String message) {
+    static Map<String, Object> failed(String message) {
         return Map.of("status", "failed", "message", message);
     }
 
-    private static void json(Context ctx, int status, Object body) {
+    static void json(Context ctx, int status, Object body) {
         try {
             ctx.status(status).contentType("application/json; charset=utf-8").result(JSON.writeValueAsString(body));
         } catch (Exception e) {

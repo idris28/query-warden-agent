@@ -55,6 +55,11 @@ public final class UserStore {
         return file;
     }
 
+    /** True for a name people can be added under (not "local user", "cli" or "mcp"). */
+    public static boolean isPersonName(String name) {
+        return name != null && NAME.matcher(name).matches() && !java.util.Set.of("cli", "mcp", "schedule").contains(name);
+    }
+
     public synchronized List<User> list() throws IOException {
         reloadIfChanged();
         return users;

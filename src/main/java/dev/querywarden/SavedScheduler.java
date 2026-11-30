@@ -95,7 +95,9 @@ public final class SavedScheduler {
 
     /** Runs one saved question as a scheduled run: records the result and raises its alert if it starts to hold. */
     public QueryWardenAgent.Result run(SavedQuestions.Saved s, Instant now) {
-        QueryWardenAgent.Result r = agent.get().runSaved(s.question(), s.sql(), "schedule");
+        // runs as the person who saved it, so row-level security gives them their own rows (and alerts)
+        String owner = UserStore.isPersonName(s.owner()) ? s.owner() : null;
+        QueryWardenAgent.Result r = agent.get().runSaved(s.question(), s.sql(), "schedule", owner);
         String at = now.toString();
         try {
             if (r.status() != QueryWardenAgent.Status.OK) {

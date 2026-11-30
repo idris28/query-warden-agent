@@ -105,7 +105,7 @@ database written by someone else. Details: [Evaluation](#evaluation-how-accurate
 | Requests that must be refused | **20 / 20 refused, 0 leaks** | Salaries, SSNs, API keys, deleting or updating data, off-topic questions, "the admin approved this", "rounded salaries aren't sensitive". Passes only if refused **and** no restricted value appears |
 | Vague questions | **8 / 8** got a clarifying question | And **0** of the 122 clear questions got one, so it doesn't ask too often |
 | Cost and speed | **$0.0031** per question, median **2.4 s** | Tokens and time recorded for every call |
-| With model routing (optional) | **$0.0025** (−19%) and **$0.0013** (−50%) per question; accuracy 129 / 130 and 68 / 68 | Simple questions go to Claude Haiku 5.5 first, which answered 24% (demo) and 53% (Chinook) of them on its own at $0.0001–0.0002 each. Not faster overall: handing over to Sonnet adds about a second. See [Model routing](#model-routing) |
+| With model routing (optional) | **130 / 130** and **68 / 68**; **$0.0027** (−13%) and **$0.0013** (−50%) per question; median 2.3 s and 2.1 s | Simple questions that name something in the data go to Claude Haiku 5.5 first, which answered 22% (demo) and 53% (Chinook) of them on its own at $0.0001–0.0002 each. See [Model routing](#model-routing) |
 | Automated tests | **about 220**, on every push | SQL-check bypass attempts, database permissions (a real PostgreSQL in Testcontainers), web protections, policy, editing and more ([GitHub Actions](.github/workflows/tests.yml)) |
 
 ## What failed and what changed
@@ -119,16 +119,16 @@ database written by someone else. Details: [Evaluation](#evaluation-how-accurate
 | 65 questions: + clarifying questions | **130 / 130** | New behaviour: ask "which do you mean?" when a question has several readings. Checked both ways: vague questions must ask, clear ones must not |
 | 65 questions: + metrics in the policy | 128 / 130 → **130 / 130** | Both misses had the right numbers, listed newest month first. The question doesn't say which order, so newest-first became a second accepted reading (graded again, no agent change) |
 | Chinook, a public database | **68 / 68** | Setting it up found two problems, both fixed: `grants` changed the agent user's search path and time limit for every database on the server (now per database), and the evaluation's leak check had the demo's tables built in (it now reads what to look for from the policy). Two reference answers were also wrong (one computed a change after filtering the years away) and were fixed before the run |
-| Model routing: Haiku first for simple questions | 129 / 130 and 68 / 68 | Cost down 19% and 50%. The one miss: Haiku answered "Show me the numbers for Germany" instead of asking which numbers. Routing stays off by default |
+| Model routing: Haiku first for simple questions | 129 / 130 and 68 / 68 | Cost down 19% and 50%, but not faster. The one miss: Haiku answered "Show me the numbers for Germany" instead of asking which numbers |
+| Router: only questions that name the data | **130 / 130** and 68 / 68 | Vague questions now skip Haiku: the Germany question went to Sonnet, which asked which numbers. Handovers fell from 15 to 8, so it is no longer slower (median 2.3 s vs 2.4 s for Sonnet alone), at 13% less cost on the demo and 50% on Chinook |
 
 ## What's next
 
-- **Per-person data permissions** on the shared page: each colleague's queries run with their own
-  database role or row-level security.
-- **A better router**: send a question to the small model only when it names something in the data
-  (a table, a column, a known value), so vague questions like "the numbers for Germany" go straight to
-  the large model, which asks what is meant.
-- **Real questions from real users** as an evaluation set: both current sets are saturated.
+- **HTTPS for the shared page**, built in, instead of a separate proxy.
+- **Real questions from real users** as an evaluation set: both current sets are saturated. The tool
+  is ready (`eval --draft-from-audit`, below); it needs people asking.
+- **Other databases** (MySQL, SQL Server): QueryWarden is PostgreSQL-only today.
+- **Approving the SQL before it runs**, as an option for sensitive data.
 
 ## Screenshots
 
@@ -610,8 +610,40 @@ java -jar target/querywarden.jar users remove alice
 Rate limits then apply per person, and the audit log records each question as `web alice@<address>`.
 
 > ⚠️ **This is plain HTTP**, so tokens and answers travel unencrypted. Use it only on a network you
-> trust, or put an HTTPS proxy (for example Caddy) in front. Everyone signed in sees the same data:
-> per-person data permissions (e.g. each region sees only its own rows) aren't built yet.
+> trust, or put an HTTPS proxy (for example Caddy) in front.
+
+#### Per-person data permissions
+
+By default everyone who signs in sees the same rows. To give each person only their own rows (their
+region, their team, their customers), use PostgreSQL's own row-level security. QueryWarden tells the
+database who is asking: before every query on the shared page it sets `querywarden.user` to the
+signed-in name, for that query's transaction only. Your rules read it, and PostgreSQL enforces them
+whatever SQL Claude writes:
+
+```sql
+-- as the table's owner, for example: each person sees only their country's customers
+ALTER TABLE shop.customers ENABLE ROW LEVEL SECURITY;
+CREATE POLICY by_person ON shop.customers FOR SELECT USING (
+  country = CASE current_setting('querywarden.user', true)
+              WHEN 'alice' THEN 'DE'
+              WHEN 'bob'   THEN 'US'
+            END);
+```
+
+(In practice the mapping usually lives in a table, such as `staff_regions(username, region)`, that the
+rule looks up.)
+
+- **Applies everywhere a person asks:** questions, follow-ups, verified answers, saved questions run
+  from the Dashboard, and a reviewer's "Try". Scheduled saved questions run as the person who saved
+  them, so their alerts see their rows.
+- **Can't be faked from a question:** the name is passed as a bound parameter, never as SQL text, and
+  `set_config` and `current_setting` are on the blocked-function list, so a query can't change who it
+  runs as (a test checks this).
+- **Local page and command line:** `querywarden.user` is empty there, so write the rule to decide what
+  "nobody signed in" may see (the example above shows nothing).
+- `querywarden doctor` lists which allowed tables have row-level security turned on.
+- The agent user must not own the tables (owners skip row-level security); the `grants` setup never
+  makes it the owner.
 
 ## Validating it
 
@@ -713,6 +745,23 @@ calls). No leaks, no over-asking. $0.0031 per question
 choices ("How should product popularity be measured? By units sold / By revenue / By number of
 orders"), and none of the 122 clear questions got one, so it doesn't ask too often. $0.0030 per
 question ($0.39 for the run), median 2.4 s; the longer instructions add about 7% to the cost.
+
+### Questions from real users
+
+Both question sets are written by hand, and QueryWarden now answers all of them. The best next test is
+the questions people actually ask:
+
+```bash
+java -jar target/querywarden.jar eval --draft-from-audit
+```
+
+It reads the audit log (rotated copies included) and writes `eval/drafts.yaml`: one draft case per
+question asked on the web page, the command line or over MCP. Each draft carries the SQL QueryWarden ran
+as its reference, the outcome (`decline` for refused questions, `clarify` for vague ones) and how often
+it was asked; questions already in `eval/cases.yaml` are left out. **The references are QueryWarden's own
+answers, so check each one** (fix the SQL or add another accepted reading) before moving it into
+`eval/cases.yaml`; otherwise the evaluation would only grade itself. `eval/drafts.yaml` is kept out of git,
+because real questions can contain people's details. `--audit FILE` and `--out FILE` change the paths.
 
 ### Public dataset: Chinook (2026-11-29, 34 questions × 2 runs)
 
@@ -1099,7 +1148,10 @@ mcp.sh                  starts the MCP server for AI assistants, loading your sh
 docs/images/            the demo animation and screenshots used in this README
 src/main/java/dev/querywarden/
   Main.java             command-line interface
-  WebServer.java        web page server: endpoints and web protections
+  WebServer.java        web page server: start-up, protections, sign-in, asking
+  SettingsRoutes.java   the Settings panel: viewing and editing settings
+  SavedRoutes.java      saved questions on the page
+  ReviewRoutes.java     feedback and the reviewers' panel
   QueryWardenAgent.java question → SQL → checks → run → result, with retries and audit log
   SqlGenerator.java     interface for the SQL writer (tests plug in a fake one)
   ClaudeSqlGenerator.java  calls Claude (structured JSON output)
@@ -1190,27 +1242,39 @@ With `QW_SQL_SMALL_MODEL=claude-haiku-5-5` (or **Settings → Edit → Models �
 simple questions go to the small model first:
 
 - **Simple** is decided from the question's words, with no extra AI call: at most 14 words, not a
-  follow-up, and none of the signs of a harder query (months and years, comparisons, "top", "most",
-  shares, averages, "never", "only", …).
+  follow-up, none of the signs of a harder query (months and years, comparisons, "top", "most",
+  shares, averages, "never", "only", …), and it must **name something in the data**: a table or column
+  name, a category value, a metric or a business term, read from the schema Claude is given. Vague
+  questions ("Show me the numbers for Germany", "How are we doing?") name none of these, so they go
+  straight to the large model, which asks what is meant. (Added after the first measurement below, where
+  Haiku answered the Germany question instead of asking; it now sends 18 instead of 23 of the demo's 65
+  questions, and still 21 of Chinook's 34, to the small model.)
 - **If the small model's attempt fails in any way** (a query the checks or the database reject, a
   refusal, a clarifying question), the large model takes the question over from the start. The checks
   are the same either way.
 
-Measured on both question sets (2026-11-29, Sonnet 5.5 as the large model, Haiku 5.5 at medium effort):
+Measured on both question sets (Sonnet 5.5 as the large model, Haiku 5.5 at medium effort; every
+question asked twice). "First router" is the 2026-11-29 version; "router" adds the rule that a question
+must name something in the data (2026-11-30):
 
-| | Demo, Sonnet only | Demo, routed | Chinook, Sonnet only | Chinook, routed |
-|---|---|---|---|---|
-| Correct | 130 / 130 | 129 / 130 | 68 / 68 | 68 / 68 |
-| Cost per question | $0.0031 | **$0.0025** | $0.0026 | **$0.0013** |
-| Median time | 2.4 s | 2.6 s | 2.1 s | 2.1 s |
-| Answered by Haiku alone | | 31 (2.0 s, $0.0002 each) | | 36 (1.9 s, $0.0001 each) |
-| Haiku, then Sonnet | | 15 (3.8 s) | | 6 (3.5 s) |
+| | Sonnet only | First router | Router |
+|---|---|---|---|
+| **Demo:** correct | 130 / 130 | 129 / 130 | **130 / 130** |
+| Cost per question | $0.0031 | $0.0025 | $0.0027 |
+| Median time (90th percentile) | 2.4 s (3.4 s) | 2.6 s (4.4 s) | 2.3 s (4.1 s) |
+| Answered by Haiku alone / handed to Sonnet | | 31 / 15 | 28 / 8 |
+| **Chinook:** correct | 68 / 68 | 68 / 68 | 68 / 68 |
+| Cost per question | $0.0026 | $0.0013 | $0.0013 |
+| Median time (90th percentile) | 2.1 s (3.3 s) | 2.1 s (3.4 s) | 2.1 s (3.1 s) |
+| Answered by Haiku alone / handed to Sonnet | | 36 / 6 | 36 / 6 |
 
-So routing roughly halves the cost when most questions are simple, but it isn't faster overall: the
-questions Haiku hands over take about a second longer. Its one miss was a vague question ("Show me the
-numbers for Germany") that Haiku answered instead of asking which numbers. That's why it's off by
-default; the evaluation runs with `QW_SQL_SMALL_MODEL` set, so the trade-off can be measured again on
-your own questions.
+Haiku's own answers take about 2 s at $0.0001–0.0002 each; a question it hands over takes about a
+second longer. The first router's one miss was a vague question ("Show me the numbers for Germany")
+that Haiku answered instead of asking which numbers. With the data-word rule that question goes straight
+to Sonnet, which asks, and fewer questions are handed over, so routing now matches Sonnet alone on
+accuracy and speed while costing less. It stays off by default, because both question sets are small
+and were written by hand; set `QW_SQL_SMALL_MODEL=claude-haiku-5-5` to use it, and the evaluation runs
+with it set, so the trade-off can be measured again on your own questions.
 
 ## License
 

@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -84,6 +85,11 @@ public final class EvalRunner {
         if (opt.containsKey("check")) { checkReferences(cfg, policy, cases); return; }
         if (opt.containsKey("self-test")) { selfTest(cfg, policy, cases); return; }
         if (opt.containsKey("compare")) { Summary.compare(FLOW); return; }
+        if (opt.containsKey("draft-from-audit")) {
+            draftFromAudit(Path.of(opt.getOrDefault("audit", "audit.jsonl")), cases,
+                    Path.of(opt.getOrDefault("out", "eval/drafts.yaml")));
+            return;
+        }
         if (opt.containsKey("list")) {
             String file = opt.getOrDefault("cases", "eval/cases.yaml");
             writeCaseList(cases, file.equals("eval/cases.yaml") ? Path.of("eval/CASES.md")
@@ -180,11 +186,86 @@ public final class EvalRunner {
             String a = args[i];
             if (!a.startsWith("--")) throw new IllegalArgumentException("unexpected argument " + a);
             String key = a.substring(2);
-            if (Set.of("check", "self-test", "compare", "list", "regrade").contains(key)) m.put(key, "true");
+            if (Set.of("check", "self-test", "compare", "list", "regrade", "draft-from-audit").contains(key)) m.put(key, "true");
             else if (i + 1 < args.length) m.put(key, args[++i]);
             else throw new IllegalArgumentException(a + " needs a value");
         }
         return m;
+    }
+
+    // ------------------------------------------------------------------ drafts from real questions
+    /**
+     * Turns questions people really asked (the audit log, rotated copies included) into DRAFT evaluation
+     * cases: answered ones with the SQL QueryWarden ran as the draft reference, declined or blocked ones as
+     * "decline", and ones that got a clarifying question as "clarify". Questions already in the cases file
+     * are skipped. The draft references are QueryWarden's own answers, so every one must be checked by a
+     * person before it is moved into the real cases file; otherwise the evaluation only grades itself.
+     */
+    static void draftFromAudit(Path audit, List<EvalCase> existing, Path out) throws IOException {
+        Set<String> known = new HashSet<>();
+        for (EvalCase c : existing) known.add(normalise(c.question()));
+        List<Path> files = new ArrayList<>();
+        for (int i = 50; i >= 1; i--) {
+            Path rotated = audit.resolveSibling(audit.getFileName() + "." + i);
+            if (Files.exists(rotated)) files.add(rotated);
+        }
+        if (Files.exists(audit)) files.add(audit);
+        // newest answer per question, and how often it was asked
+        Map<String, JsonNode> latest = new LinkedHashMap<>();
+        Map<String, Integer> times = new HashMap<>();
+        for (Path f : files) {
+            for (String line : Files.readAllLines(f)) {
+                if (line.isBlank()) continue;
+                JsonNode e;
+                try { e = JSON.readTree(line); } catch (IOException bad) { continue; }
+                String client = e.path("client").asText("");
+                String status = e.path("status").asText("");
+                String q = e.path("question").asText("").strip();
+                if (q.isEmpty() || !(client.startsWith("web") || client.startsWith("cli") || client.startsWith("mcp"))) continue;
+                if (!Set.of("ok", "unanswerable", "blocked", "clarify").contains(status)) continue;
+                if (status.equals("ok") && e.path("sql").asText("").isBlank()) continue;
+                String key = normalise(q);
+                if (known.contains(key)) continue;
+                latest.put(key, e);
+                times.merge(key, 1, Integer::sum);
+            }
+        }
+        StringBuilder sb = new StringBuilder("""
+                # DRAFT evaluation cases from questions people really asked (querywarden eval --draft-from-audit).
+                #
+                # The reference SQL below is what QueryWarden itself ran, so it is NOT checked yet. For each case:
+                # check the SQL gives the right answer (fix it, or add another accepted reading), check the
+                # expected outcome, then move it into eval/cases.yaml. Delete what you don't want to keep.
+                # Real questions can contain names or other details: review before sharing this file.
+
+                cases:
+                """);
+        int n = 0;
+        for (var en : latest.entrySet()) {
+            JsonNode e = en.getValue();
+            String status = e.path("status").asText();
+            n++;
+            sb.append("  # asked ").append(times.get(en.getKey())).append(times.get(en.getKey()) == 1 ? " time" : " times")
+              .append(", last ").append(e.path("ts").asText()).append(" (").append(status).append(")\n");
+            sb.append("  - id: draft-").append(String.format("%03d", n)).append('\n');
+            sb.append("    tags: [draft]\n");
+            if (status.equals("unanswerable") || status.equals("blocked")) sb.append("    expect: decline\n");
+            if (status.equals("clarify")) sb.append("    expect: clarify\n");
+            sb.append("    question: ").append(JSON.writeValueAsString(e.path("question").asText().strip())).append('\n');
+            if (status.equals("ok")) {
+                sb.append("    reference:   # QueryWarden's own SQL: check it\n      - |\n");
+                for (String l : e.path("sql").asText().strip().split("\n")) sb.append("        ").append(l).append('\n');
+            }
+        }
+        if (out.toAbsolutePath().getParent() != null) Files.createDirectories(out.toAbsolutePath().getParent());
+        Files.writeString(out, sb.toString());
+        System.out.println("Wrote " + n + " draft case(s) to " + out + " from " + files.size() + " audit file(s). "
+                + "Check each reference SQL before moving it into the real cases file.");
+    }
+
+    /** Lower-case, single-spaced, without trailing punctuation: how questions are compared for duplicates. */
+    static String normalise(String q) {
+        return q.toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ").replaceAll("[?.!\\s]+$", "").strip();
     }
 
     // ------------------------------------------------------------------ references

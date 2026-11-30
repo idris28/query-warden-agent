@@ -50,3 +50,5 @@ Thumbs.db
 graphify-out/
 # - older copies of rotated logs (audit.jsonl.1, alerts.jsonl.2, …)
 *.jsonl.[0-9]*
+# - draft evaluation cases from real questions: may contain people's details, review before sharing
+eval/drafts.yaml

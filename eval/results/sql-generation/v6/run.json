@@ -1,0 +1,12 @@
+{
+  "variant" : "v6",
+  "sql_model" : "claude-sonnet-5-5",
+  "sql_effort" : "medium",
+  "sql_small_model" : "claude-haiku-5-5",
+  "sql_small_effort" : "medium",
+  "reps" : 2,
+  "cases" : 65,
+  "started" : "2026-11-30T14:38:05.517557Z",
+  "wall_clock_s" : 84.42,
+  "finished" : "2026-11-30T14:39:30.217505Z"
+}

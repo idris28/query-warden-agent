@@ -74,4 +74,27 @@ class ModelSettingsTest {
             org.junit.jupiter.api.Assertions.assertFalse(RoutingSqlGenerator.simple(q, false), q);
         org.junit.jupiter.api.Assertions.assertFalse(RoutingSqlGenerator.simple("How many orders?", true), "follow-ups go to the large model");
     }
+
+    @Test
+    void routerSendsOnlyQuestionsThatNameTheDataToTheSmallModel() {
+        String prompt = """
+                TABLE customers (
+                    id integer
+                    country text  -- values: BR, DE, US
+                )
+                TABLE orders (
+                    customer_id integer
+                    status text  -- values: delivered, pending
+                )
+
+                Metrics. When the question asks for one of these measures...
+                - revenue: Money from orders that weren't cancelled.
+                """;
+        var vocab = RoutingSqlGenerator.vocabulary(prompt);
+        org.junit.jupiter.api.Assertions.assertTrue(vocab.containsAll(java.util.List.of("customer", "country", "de", "pending", "revenue")), vocab.toString());
+        for (String q : java.util.List.of("How many customers do we have?", "Revenue by country", "How many pending orders are there?"))
+            org.junit.jupiter.api.Assertions.assertTrue(RoutingSqlGenerator.simple(q, false, vocab), q);
+        for (String q : java.util.List.of("Show me the numbers for Germany", "How are we doing?", "What is the weather in Paris?"))
+            org.junit.jupiter.api.Assertions.assertFalse(RoutingSqlGenerator.simple(q, false, vocab), q + ": names nothing in the data");
+    }
 }

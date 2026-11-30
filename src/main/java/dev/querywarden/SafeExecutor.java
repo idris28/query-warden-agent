@@ -69,13 +69,30 @@ public final class SafeExecutor {
         this.policy = policy;
     }
 
+    /** Name of the database setting that tells row-level security rules who is asking. */
+    public static final String USER_SETTING = "querywarden.user";
+
     public QueryResult execute(String sql) throws ExecutionException {
+        return execute(sql, null);
+    }
+
+    /**
+     * Runs a checked query. {@code user} is the signed-in person on a shared page (null or empty
+     * otherwise): it is set as {@value #USER_SETTING} for this transaction only, so the database's own
+     * row-level security rules can limit each person's rows. It is passed as a bound parameter, never as
+     * SQL text, and the query itself can't change it (set_config and current_setting are blocked).
+     */
+    public QueryResult execute(String sql, String user) throws ExecutionException {
         try (Connection c = agentConnections.getConnection()) {
             c.setAutoCommit(false);
             c.setReadOnly(true);
             try (Statement st = c.createStatement()) {
                 st.execute("SET LOCAL statement_timeout = " + policy.timeoutMillis());
                 st.execute("SET LOCAL search_path = " + Database.ident(policy.schema()));
+                try (var who = c.prepareStatement("SELECT set_config('" + USER_SETTING + "', ?, true)")) {
+                    who.setString(1, user == null ? "" : user);   // true: this transaction only
+                    who.execute();
+                }
                 st.setMaxRows(policy.maxRows() + 1);
                 st.setQueryTimeout(Math.max(1, policy.timeoutMillis() / 1000 + 2)); // client-side backstop
 
