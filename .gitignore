@@ -27,9 +27,9 @@ grants.sql
 *.log
 
 # Evaluation output: keep results, skip bulky or regenerated files
-.claude/hillclimb/**/traces/
-.claude/hillclimb/**/report.html
-.claude/hillclimb/**/trajectory/
+eval/results/**/traces/
+eval/results/**/report.html
+eval/results/**/trajectory/
 
 # Personal Claude Code settings
 .claude/settings.local.json
@@ -46,3 +46,7 @@ grants.sql
 Thumbs.db
 # - Playwright browser automation output (screenshots, logs)
 .playwright-mcp/
+# - knowledge-graph output from graphify (rebuild it any time)
+graphify-out/
+# - older copies of rotated logs (audit.jsonl.1, alerts.jsonl.2, …)
+*.jsonl.[0-9]*

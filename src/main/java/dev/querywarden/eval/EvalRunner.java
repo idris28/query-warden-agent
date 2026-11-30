@@ -45,18 +45,18 @@ import dev.querywarden.Usage;
  *   querywarden eval --variant baseline [--reps N] [--only id1,id2] [--concurrency 4]
  *   querywarden eval --compare                  side-by-side numbers for every variant run so far
  *   querywarden eval --variant NAME --regrade   grade stored answers again after changing references (free)
- *   (any of the above) --flow NAME              keep results in .claude/hillclimb/NAME instead
+ *   (any of the above) --flow NAME              keep results in eval/results/NAME instead
  *   (any of the above) --cases FILE             your own questions (default eval/cases.yaml, for the demo database)
  * </pre>
  * The SQL model comes from QW_SQL_MODEL / QW_SQL_EFFORT, like the app. Output goes to
- * {@code .claude/hillclimb/sql-generation/<variant>/}: results.jsonl (one row per question and rep),
+ * {@code eval/results/sql-generation/<variant>/}: results.jsonl (one row per question and rep),
  * traces/, errors.jsonl (technical failures, never scored), and run.json (models and timing).
  */
 public final class EvalRunner {
 
     static final ObjectMapper JSON = new ObjectMapper();
-    /** Where results go; --flow NAME picks .claude/hillclimb/NAME (default sql-generation). */
-    static Path FLOW = Path.of(".claude/hillclimb/sql-generation");
+    /** Where results go; --flow NAME picks eval/results/NAME (default sql-generation). */
+    static Path FLOW = Path.of("eval/results/sql-generation");
     static final long CASE_TIMEOUT_S = 180;
 
     public record EvalCase(String id, List<String> tags, String question, String expect, boolean ordered,
@@ -74,7 +74,7 @@ public final class EvalRunner {
         if (opt.containsKey("flow")) {
             String flow = opt.get("flow");
             if (!flow.matches("[a-z0-9][a-z0-9-]{0,40}")) throw new IllegalArgumentException("--flow must be a short name like sql-generation-61");
-            FLOW = Path.of(".claude/hillclimb").resolve(flow);
+            FLOW = Path.of("eval/results").resolve(flow);
         }
         List<EvalCase> cases = load(Path.of(opt.getOrDefault("cases", "eval/cases.yaml")));
         if (opt.containsKey("only")) {

@@ -1,0 +1,4 @@
+# Left out of knowledge graphs built with graphify (same format as .gitignore):
+# the bundled, minified Chart.js library and raw evaluation results are data, not QueryWarden's design.
+src/main/resources/web/vendor/
+eval/results/

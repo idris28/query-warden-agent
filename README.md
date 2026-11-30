@@ -694,7 +694,7 @@ QW_SQL_MODEL=claude-sonnet-5-5 QW_SQL_EFFORT=medium java -jar target/querywarden
 java -jar target/querywarden.jar eval --compare
 ```
 
-Results go to `.claude/hillclimb/sql-generation/<variant>/` (`results.jsonl`, `traces/`,
+Results go to `eval/results/sql-generation/<variant>/` (`results.jsonl`, `traces/`,
 `errors.jsonl` for technical failures, which are never scored). A run can be resumed; finished
 questions are skipped.
 
@@ -1045,9 +1045,25 @@ fake Claude. Failed runs keep the test reports for 7 days.
 | `QW_HELPER_MODEL` / `QW_HELPER_EFFORT` | `claude-haiku-5-5` / `low` | Model for examples, summaries and follow-ups |
 | `QW_SQL_SMALL_MODEL` / `QW_SQL_SMALL_EFFORT` | off / `medium` | Routing: simple questions to this model first ([Model routing](#model-routing)) |
 | `QW_ALERT_WEBHOOK` | none | Slack or Teams incoming-webhook URL that saved-question alerts are also sent to |
+| `QW_LOG_MAX_MB` / `QW_LOG_KEEP` | `20` / `5` | Size at which `audit.jsonl`, `alerts.jsonl` and the settings change log start a new file, and how many older files to keep (see [Logs and how long questions are kept](#logs-and-how-long-questions-are-kept)) |
 
 Models chosen on the web page (`.querywarden/models.json`) win over the `QW_*_MODEL` / `QW_*_EFFORT`
 variables, except in `eval`.
+
+## Logs and how long questions are kept
+
+| File | What it holds | Kept |
+|---|---|---|
+| `audit.jsonl` | Every question, the SQL tried, the outcome, who asked (shared mode), tokens and cost | Rotated by size |
+| `alerts.jsonl` | Alerts raised by saved questions | Rotated by size |
+| `.querywarden/policy-changes.jsonl` | Who changed which setting on the page, and when | Rotated by size |
+| `feedback.jsonl` | "Correct" / "Wrong" feedback and how it was resolved | Not rotated: it holds open review items; it only grows when people give feedback |
+
+When a rotated log would pass `QW_LOG_MAX_MB` (default 20 MB), it becomes `audit.jsonl.1`, older copies
+move up (`.2`, `.3`, …) and the oldest beyond `QW_LOG_KEEP` (default 5) is deleted. Each log therefore
+stays under about 120 MB, and the oldest questions are the first to go. To keep less history, lower
+either setting; `QW_LOG_KEEP=0` keeps only the current file. All of these files stay on this computer and
+are kept out of git.
 
 ## Limitations
 
@@ -1074,9 +1090,11 @@ eval/
   cases.yaml            the 65 evaluation questions for the demo database, with reference SQL
   CASES.md              the same, readable (querywarden eval --list)
   chinook/              the Chinook evaluation: policy written by `init`, 34 questions, readable list
+  results/              stored evaluation runs (results.jsonl and run.json per variant; traces ignored)
 docker-compose.yml      local Postgres 16 for the demo; `--profile app` also runs QueryWarden itself
 Dockerfile              builds and runs QueryWarden in a container (no Java or Maven needed)
 demo.sh                 the demo in one command: database, build, sample data, web page
+.graphifyignore         what knowledge graphs built with graphify leave out (bundled Chart.js, raw results)
 mcp.sh                  starts the MCP server for AI assistants, loading your shell's environment
 docs/images/            the demo animation and screenshots used in this README
 src/main/java/dev/querywarden/
@@ -1105,6 +1123,7 @@ src/main/java/dev/querywarden/
   PolicyInit.java       `init`: a first policy written from any database
   PolicyEditor.java     changes policy.yaml from the Settings panel (checks, backups, undo, log)
   ModelSwitch.java      models chosen on the page, switched without a restart
+  LogFiles.java         appends to the logs and rotates them by size
   McpServer.java        MCP server (JSON-RPC over stdin/stdout) for AI assistants
   RoutingSqlGenerator.java  simple questions to a small model first, handing over to the large one
   eval/                 evaluation runner, result matcher and summary

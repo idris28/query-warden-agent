@@ -120,7 +120,7 @@ public final class SavedScheduler {
         m.put("name", e.name());
         m.put("message", e.message());
         m.put("value", e.value());
-        Files.writeString(alertLog, JSON.writeValueAsString(m) + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        LogFiles.append(alertLog, JSON.writeValueAsString(m));
         if (webhook != null) {
             try {
                 HttpRequest req = HttpRequest.newBuilder(URI.create(webhook)).timeout(Duration.ofSeconds(10))

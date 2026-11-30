@@ -200,7 +200,7 @@ public final class PolicyEditor {
         e.put("file", file.getFileName().toString());
         e.put("backup", backup);
         e.put("changes", changes.stream().map(c -> Map.of("key", c.key(), "text", c.text(), "widens", c.widens())).toList());
-        Files.writeString(log, JSON.writeValueAsString(e) + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        LogFiles.append(log, JSON.writeValueAsString(e));
     }
 
     // ------------------------------------------------------------------ the file text

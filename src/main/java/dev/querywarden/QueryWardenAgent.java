@@ -553,8 +553,7 @@ public final class QueryWardenAgent {
 
     private void writeUnlocked(Map<String, Object> e) {
         try {
-            Files.writeString(auditLog, JSON.writeValueAsString(e) + "\n",
-                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            LogFiles.append(auditLog, JSON.writeValueAsString(e));   // rotated at QW_LOG_MAX_MB
         } catch (IOException ex) {
             System.err.println("warning: could not write audit log: " + ex.getMessage());
         }
